@@ -4,7 +4,7 @@ import { sanitizePrompt } from "@/lib/sanitize";
 import { validateLicenseKey } from "@/lib/license-validator";
 
 export const runtime = "nodejs";
-export const maxDuration = 45;
+export const maxDuration = 60;
 
 /**
  * High-Speed Multiple-Choice Examination Solver
