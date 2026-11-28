@@ -366,7 +366,7 @@ async function callOpenAICompatible(
 
   timeoutMs = 30_000,
 
-  maxTokens = 2048
+  maxTokens = 8192
 
 ): Promise<{ success: boolean; text?: string; status?: number; error?: string }> {
 
@@ -484,11 +484,11 @@ async function callGroq(
 
   const chosenKey = keys[Math.floor(Math.random() * keys.length)] || provider.api_key;
 
-  const maxTokens = mode === "mcq" ? 400 : 2048;
+  const maxTokens = 8192;
 
 
 
-  return callOpenAICompatible(endpoint, chosenKey, model, prompt, systemPrompt, 20_000, maxTokens);
+  return callOpenAICompatible(endpoint, chosenKey, model, prompt, systemPrompt, 35_000, maxTokens);
 
 }
 
@@ -534,7 +534,7 @@ async function callGemini(
 
       const controller = new AbortController();
 
-      const timer = setTimeout(() => controller.abort(), 25_000);
+      const timer = setTimeout(() => controller.abort(), 45_000);
 
 
 
@@ -542,7 +542,7 @@ async function callGemini(
 
         temperature: 0.1,
 
-        maxOutputTokens: mode === "mcq" ? 400 : 2048,
+        maxOutputTokens: 8192,
 
       };
 
@@ -656,7 +656,7 @@ async function callAnthropic(
 
   const controller = new AbortController();
 
-  const timer = setTimeout(() => controller.abort(), 35_000);
+  const timer = setTimeout(() => controller.abort(), 45_000);
 
 
 
@@ -664,7 +664,7 @@ async function callAnthropic(
 
     model,
 
-    max_tokens: 4096,
+    max_tokens: 8192,
 
     messages: [{ role: "user", content: prompt }],
 
@@ -776,11 +776,11 @@ async function callGenericOpenAI(
 
   const chosenKey = keys[Math.floor(Math.random() * keys.length)] || provider.api_key;
 
-  const maxTokens = mode === "mcq" ? 400 : 2048;
+  const maxTokens = 8192;
 
 
 
-  return callOpenAICompatible(endpoint, chosenKey, model, prompt, systemPrompt, 25_000, maxTokens);
+  return callOpenAICompatible(endpoint, chosenKey, model, prompt, systemPrompt, 45_000, maxTokens);
 
 }
 
@@ -1180,19 +1180,35 @@ export async function executeBrainQuery(params: {
 
       const optCount = params.optionsCount === 5 ? 5 : 4;
 
-      if (optCount === 5) {
+      const optRange = optCount === 5 ? "1, 2, 3, 4, or 5 (where A=1, B=2, C=3, D=4, E=5)" : "1, 2, 3, or 4 (where A=1, B=2, C=3, D=4)";
 
-        systemPrompt =
+      systemPrompt =
 
-          "You are an ultra-fast exam MCQ solver for a 5-option question (Options 1 to 5, or A to E). Output in this exact format:\n<1-sentence concise rationale>\nAnswer: <digit>\nWhere <digit> is 1, 2, 3, 4, or 5. Do not output anything else.";
+        `You are an expert exam multiple-choice question (MCQ) solver with deep knowledge in computer science, mathematics, reasoning, aptitude, and verbal ability.\n` +
 
-      } else {
+        `INSTRUCTIONS:\n` +
 
-        systemPrompt =
+        `1. Detect and solve ALL multiple-choice questions provided in the input (there may be 1 single question or a list of multiple questions, up to 25+ questions).\n` +
 
-          "You are an ultra-fast exam MCQ solver for a 4-option question (Options 1 to 4, or A to D). Output in this exact format:\n<1-sentence concise rationale>\nAnswer: <digit>\nWhere <digit> is 1, 2, 3, or 4. Do not output anything else.";
+        `2. Solve EVERY question in exact order (Q1, Q2, Q3, ...) without skipping any.\n` +
 
-      }
+        `3. Provide concise step-by-step reasoning for each question.\n` +
+
+        `4. Use ONLY option digits from ${optRange}.\n` +
+
+        `5. At the VERY END of your response, output the final answers on their own lines:\n` +
+
+        `   - If there is ONLY ONE question: Answer: <number>\n` +
+
+        `   - If there are MULTIPLE questions, write one line per question in order:\n` +
+
+        `     Q1: <number>\n` +
+
+        `     Q2: <number>\n` +
+
+        `     ...\n` +
+
+        `6. Do NOT write anything after the final answer lines.`;
 
     } else if (mode === "explain") {
 

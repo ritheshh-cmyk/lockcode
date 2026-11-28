@@ -102,25 +102,8 @@ def sanitize_extracted_text(text: str) -> str:
             continue
         cleaned.append(ln)
 
-    # Deduplicate repeating multi-line blocks (e.g. question + options echoed twice)
-    n = len(cleaned)
-    for block_len in range(1, n // 2 + 1):
-        if n % block_len == 0:
-            block = cleaned[:block_len]
-            if block * (n // block_len) == cleaned:
-                return "\n".join(block).strip()
-
-    half = n // 2
-    if half > 0 and cleaned[:half] == cleaned[half:2 * half]:
-        return "\n".join(cleaned[:half]).strip()
-
-    seen = set()
-    result = []
-    for ln in cleaned:
-        if ln not in seen:
-            seen.add(ln)
-            result.append(ln)
-    return "\n".join(result).strip()
+    # Return cleaned lines with consecutive duplicates removed
+    return "\n".join(cleaned).strip()
 
 
 def _ensure_desktop():
