@@ -68,12 +68,15 @@ export function LicensesTab({ licenses, setLicenses, providers = [], onRefresh, 
       }
     };
     fetchPresence();
-    const iv = setInterval(fetchPresence, 10_000);
+    const iv = setInterval(() => {
+      fetchPresence();
+      void onRefresh();
+    }, 15_000);
     return () => {
       mounted = false;
       clearInterval(iv);
     };
-  }, []);
+  }, [onRefresh]);
 
   const now = new Date();
 
