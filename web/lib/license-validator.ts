@@ -9,12 +9,17 @@ const licenseValidationCache = new Map<string, CachedLicenseValidation>();
 
 /**
  * Validate license per query (payload-bound killswitch).
+ * Strictly requires an active, non-expired 8-digit registration key.
  * Returns null if valid, error string if invalid.
  */
 export async function validateLicenseKey(regKey: string): Promise<string | null> {
   const normalizedKey = (regKey || "").trim();
-  if (!normalizedKey || normalizedKey === "anonymous") {
-    return null; // bypass validation for anonymous/dev testing
+  if (!normalizedKey || normalizedKey.toLowerCase() === "anonymous") {
+    return "Registration key is required";
+  }
+
+  if (!/^\d{8}$/.test(normalizedKey)) {
+    return "Invalid registration key format (8 digits required)";
   }
 
   const now = Date.now();
@@ -39,10 +44,10 @@ export async function validateLicenseKey(regKey: string): Promise<string | null>
       err = "License expired";
     }
 
-    licenseValidationCache.set(normalizedKey, { err, expiry: now + 60_000 });
+    licenseValidationCache.set(normalizedKey, { err, expiry: now + 30_000 });
     return err;
   } catch {
-    return null; // fail-open on transient database connection error to prevent blocking valid students
+    return "License verification service temporarily unavailable";
   }
 }
 
