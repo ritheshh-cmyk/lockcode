@@ -113,7 +113,31 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ...payload, message: "Heartbeat ACK", heartbeat: true });
   }
 
-  // Atomic first activation guard (.is("machine_id", null) prevents simultaneous two-device bind race)
+  // ── Saved-session check: never auto-bind if Reset HWID cleared machine_id ──
+  if (action === "session_check") {
+    if (!license.machine_id) {
+      return NextResponse.json(
+        {
+          valid: false,
+          require_reentry: true,
+          message: "Hardware binding reset. Please enter your registration key.",
+        },
+        { status: 403 }
+      );
+    }
+    if (license.machine_id !== machine_id) {
+      return NextResponse.json(
+        {
+          valid: false,
+          message: "License already activated on another machine",
+        },
+        { status: 403 }
+      );
+    }
+    return NextResponse.json({ ...payload, message: "Welcome back" });
+  }
+
+  // ── Atomic first activation guard (.is("machine_id", null) prevents simultaneous two-device bind race) ──
   if (!license.machine_id) {
     const { data: activatedRows, error: updateError } = await supabaseAdmin
       .from("licenses")
