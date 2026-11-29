@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useCallback } from "react";
 import {
   verifyAdminPassword,
+  checkAdminSession,
+  logoutAdmin,
   fetchAllLicenses,
   getBrainProviders,
   type License,
@@ -30,11 +32,17 @@ export default function AdminControlCenter() {
   const [providers, setProviders] = useState<BrainProviderItem[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
 
-  // Load session from sessionStorage on mount
+  // Verify signed HttpOnly admin session cookie on mount
   useEffect(() => {
-    if (typeof window !== "undefined" && sessionStorage.getItem("titan_auth") === "1") {
-      setAuthenticated(true);
-    }
+    let active = true;
+    checkAdminSession().then((valid) => {
+      if (active && valid) {
+        setAuthenticated(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const loadAllData = useCallback(async () => {
@@ -79,9 +87,6 @@ export default function AdminControlCenter() {
     try {
       const ok = await verifyAdminPassword(password);
       if (ok) {
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem("titan_auth", "1");
-        }
         setAuthenticated(true);
       } else {
         setAuthError("Incorrect passcode. Access denied.");
@@ -93,7 +98,12 @@ export default function AdminControlCenter() {
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    try {
+      await logoutAdmin();
+    } catch {
+      // ignore
+    }
     if (typeof window !== "undefined") {
       sessionStorage.removeItem("titan_auth");
     }

@@ -1,21 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { testProviderConnection } from "@/lib/brain";
+import { verifyAdminRequest } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 
-function checkAdminAuth(req: NextRequest): boolean {
-  const token = req.headers.get("x-admin-token") || req.headers.get("x-app-secret");
-  const expectedToken = process.env.ADMIN_TOKEN || process.env.APP_SECRET || "lockapp-secret-2026";
-  if (token && token === expectedToken) return true;
-
-  const cookie = req.cookies.get("admin_session")?.value;
-  if (cookie && cookie === "authenticated") return true;
-
-  return false;
-}
-
 export async function POST(req: NextRequest) {
-  if (!checkAdminAuth(req)) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -33,7 +23,10 @@ export async function POST(req: NextRequest) {
   }
 
   if (!body.provider || !body.api_key) {
-    return NextResponse.json({ error: "Missing required fields (provider, api_key)" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Missing required fields (provider, api_key)" },
+      { status: 400 }
+    );
   }
 
   const result = await testProviderConnection({

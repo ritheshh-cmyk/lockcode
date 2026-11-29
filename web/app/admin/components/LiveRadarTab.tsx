@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 
 interface LiveEvent {
   id: string;
-  type: "query" | "error" | "provider_change" | "license_check" | "connected";
+  type: "query" | "error" | "provider_change" | "connected";
   timestamp: string;
   provider?: string;
   model?: string;
@@ -15,9 +15,12 @@ interface LiveEvent {
   success?: boolean;
   error?: string;
   message?: string;
+  promptPreview?: string;
+  responsePreview?: string;
 }
 
-const MAX_EVENTS = 80;
+const MAX_EVENTS = 100;
+const POLL_INTERVAL_MS = 2500;
 
 const modeColor: Record<string, string> = {
   code: "#30d158",
@@ -35,21 +38,23 @@ const providerIcon: Record<string, string> = {
   deepseek: "◈",
   cerebras: "◎",
   openrouter: "⊕",
+  nvidia: "⬢",
   custom: "◌",
 };
 
-// Subtle Web Audio API chime synthesizer (macOS inspired pop sound)
 function playRadarChime() {
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    const AudioContextClass =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioContextClass) return;
     const ctx = new AudioContextClass();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
 
     osc.type = "sine";
-    osc.frequency.setValueAtTime(880, ctx.currentTime); // A5
-    osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.08); // E6
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.08);
 
     gain.gain.setValueAtTime(0.04, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.12);
@@ -64,90 +69,145 @@ function playRadarChime() {
   }
 }
 
+function computeStats(list: LiveEvent[]) {
+  let total = 0;
+  let success = 0;
+  let errors = 0;
+  let latSum = 0;
+  let latCount = 0;
+
+  for (const ev of list) {
+    if (ev.type === "query" || ev.type === "error") {
+      total++;
+      if (ev.success !== false) success++;
+      else errors++;
+      if (ev.latency_ms && ev.latency_ms > 0) {
+        latSum += ev.latency_ms;
+        latCount++;
+      }
+    }
+  }
+
+  return {
+    total,
+    success,
+    errors,
+    avgLatency: latCount > 0 ? Math.round(latSum / latCount) : 0,
+  };
+}
+
 export function LiveRadarTab() {
   const [events, setEvents] = useState<LiveEvent[]>([]);
+  const [queuedEvents, setQueuedEvents] = useState<LiveEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
-  const [stats, setStats] = useState({ total: 0, success: 0, errors: 0, avgLatency: 0 });
+  const [activeClientsNow, setActiveClientsNow] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [filterMode, setFilterMode] = useState<string>("all");
   const [isHovered, setIsHovered] = useState(false);
+  const [manualPaused, setManualPaused] = useState(false);
+  const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
-  const esRef = useRef<EventSource | null>(null);
-  const latencySumRef = useRef(0);
-  const latencyCountRef = useRef(0);
+  const cursorRef = useRef<string | undefined>(undefined);
+  const seenIdsRef = useRef<Set<string>>(new Set());
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
 
-  const connect = useCallback(() => {
-    if (esRef.current) {
-      esRef.current.close();
+  const isPaused = isHovered || manualPaused;
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+
+  // Flush queued events whenever unpaused
+  useEffect(() => {
+    if (!isPaused && queuedEvents.length > 0) {
+      setEvents((prev) => [...queuedEvents, ...prev].slice(0, MAX_EVENTS));
+      setQueuedEvents([]);
     }
+  }, [isPaused, queuedEvents]);
 
-    const token = process.env.NEXT_PUBLIC_ADMIN_TOKEN || "lockapp-admin-token-2026";
-    const es = new EventSource(`/api/admin/stream?token=${token}`);
-    esRef.current = es;
+  const pollRadar = useCallback(async (isInitial = false) => {
+    try {
+      const qs = new URLSearchParams({ mode: "poll" });
+      if (!isInitial && cursorRef.current) {
+        qs.set("after", cursorRef.current);
+      }
 
-    es.onopen = () => {
+      const res = await fetch(`/api/admin/stream?${qs.toString()}`, {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+      });
+
+      if (!res.ok) {
+        setConnected(false);
+        setReconnecting(true);
+        return;
+      }
+
+      const data = await res.json();
       setConnected(true);
       setReconnecting(false);
-    };
 
-    es.onmessage = (e) => {
-      try {
-        const event: LiveEvent = JSON.parse(e.data);
-        if (event.type === "connected") return;
+      if (data?.presence?.activeNow && Array.isArray(data.presence.activeNow)) {
+        setActiveClientsNow(data.presence.activeNow.length);
+      }
 
-        if (soundRef.current) {
+      const incoming: LiveEvent[] = Array.isArray(data?.events) ? data.events : [];
+      const fresh: LiveEvent[] = [];
+
+      for (const ev of incoming) {
+        if (!seenIdsRef.current.has(ev.id)) {
+          seenIdsRef.current.add(ev.id);
+          fresh.push(ev);
+        }
+      }
+
+      if (fresh.length > 0) {
+        // incoming is ordered newest-first from DB
+        cursorRef.current = fresh[0].timestamp;
+
+        if (!isInitial && soundRef.current) {
           playRadarChime();
         }
 
-        setEvents((prev) => [event, ...prev].slice(0, MAX_EVENTS));
-
-        if (event.type === "query" || event.type === "error") {
-          setStats((prev) => {
-            const isOk = event.success !== false;
-            const newSuccess = prev.success + (isOk ? 1 : 0);
-            const newErrors = prev.errors + (!isOk ? 1 : 0);
-            const newTotal = prev.total + 1;
-            if (event.latency_ms) {
-              latencySumRef.current += event.latency_ms;
-              latencyCountRef.current += 1;
-            }
-            const avgLatency =
-              latencyCountRef.current > 0
-                ? Math.round(latencySumRef.current / latencyCountRef.current)
-                : 0;
-            return { total: newTotal, success: newSuccess, errors: newErrors, avgLatency };
-          });
+        if (!isInitial && isPausedRef.current) {
+          setQueuedEvents((prev) => [...fresh, ...prev].slice(0, MAX_EVENTS));
+        } else {
+          setEvents((prev) => [...fresh, ...prev].slice(0, MAX_EVENTS));
         }
-      } catch {
-        // Ignore unparseable frames
+      } else if (isInitial && !cursorRef.current && data?.serverTime) {
+        cursorRef.current = data.serverTime;
       }
-    };
-
-    es.onerror = () => {
+    } catch {
       setConnected(false);
       setReconnecting(true);
-      es.close();
-      // Auto-reconnect after 4s
-      setTimeout(() => connect(), 4000);
-    };
+    }
   }, []);
 
   useEffect(() => {
-    connect();
+    let active = true;
+    pollRadar(true);
+
+    const timer = setInterval(() => {
+      if (active) {
+        pollRadar(false);
+      }
+    }, POLL_INTERVAL_MS);
+
     return () => {
-      esRef.current?.close();
+      active = false;
+      clearInterval(timer);
     };
-  }, [connect]);
+  }, [pollRadar]);
 
   const clearEvents = () => {
     setEvents([]);
-    setStats({ total: 0, success: 0, errors: 0, avgLatency: 0 });
-    latencySumRef.current = 0;
-    latencyCountRef.current = 0;
+    setQueuedEvents([]);
+    setExpandedEventId(null);
+    cursorRef.current = new Date().toISOString();
   };
+
+  const stats = computeStats(events);
 
   const filteredEvents = events.filter((ev) => {
     if (filterMode === "all") return true;
@@ -203,33 +263,77 @@ export function LiveRadarTab() {
             }}
           >
             {connected
-              ? "Live Radar — Connected (SSE Active)"
+              ? "Live Radar — Active (Cross-Instance Sync)"
               : reconnecting
-              ? "Reconnecting to live telemetry stream..."
-              : "Disconnected"}
+              ? "Syncing with Supabase Telemetry..."
+              : "Connecting..."}
+          </span>
+          <span
+            style={{
+              fontSize: 11,
+              padding: "2px 8px",
+              borderRadius: 999,
+              background: "rgba(48,209,88,0.12)",
+              color: "#30d158",
+              border: "1px solid rgba(48,209,88,0.25)",
+              fontWeight: 600,
+            }}
+          >
+            {activeClientsNow} active keys (5m)
           </span>
         </div>
 
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-          {/* Audio Chime Toggle */}
+        <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            onClick={() => setManualPaused((p) => !p)}
+            style={{
+              background: manualPaused ? "rgba(255,159,10,0.2)" : "rgba(255,255,255,0.06)",
+              border: manualPaused
+                ? "1px solid rgba(255,159,10,0.4)"
+                : "1px solid rgba(255,255,255,0.08)",
+              borderRadius: "8px",
+              color: manualPaused ? "#ff9f0a" : "#e5e5ea",
+              padding: "6px 12px",
+              fontSize: 12,
+              cursor: "pointer",
+              fontWeight: 600,
+            }}
+          >
+            {manualPaused ? "▶ Resume Stream" : "⏸ Pause"}
+          </button>
+
           <button
             onClick={() => setSoundEnabled((prev) => !prev)}
             style={{
               background: soundEnabled ? "rgba(10,132,255,0.2)" : "rgba(255,255,255,0.06)",
-              border: soundEnabled ? "1px solid rgba(10,132,255,0.4)" : "1px solid rgba(255,255,255,0.08)",
+              border: soundEnabled
+                ? "1px solid rgba(10,132,255,0.4)"
+                : "1px solid rgba(255,255,255,0.08)",
               borderRadius: "8px",
               color: soundEnabled ? "#0a84ff" : "#86868b",
               padding: "6px 12px",
               fontSize: 12,
               cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              gap: "4px",
               fontWeight: 500,
             }}
-            title="Play sound on new event"
+            title="Play sound on new incoming query"
           >
             <span>{soundEnabled ? "🔔 Chime: ON" : "🔕 Chime: OFF"}</span>
+          </button>
+
+          <button
+            onClick={() => pollRadar(false)}
+            style={{
+              background: "rgba(255,255,255,0.06)",
+              border: "1px solid rgba(255,255,255,0.08)",
+              borderRadius: "8px",
+              color: "#e5e5ea",
+              padding: "6px 12px",
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            ↻ Refresh
           </button>
 
           <button
@@ -242,37 +346,23 @@ export function LiveRadarTab() {
               padding: "6px 14px",
               fontSize: 12,
               cursor: "pointer",
-              fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
             }}
           >
-            Clear Log
+            Clear View
           </button>
-
-          {!connected && (
-            <button
-              onClick={connect}
-              style={{
-                background: "#0a84ff",
-                border: "none",
-                borderRadius: "8px",
-                color: "#fff",
-                padding: "6px 14px",
-                fontSize: 12,
-                cursor: "pointer",
-                fontWeight: 600,
-                fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
-              }}
-            >
-              Reconnect
-            </button>
-          )}
         </div>
       </div>
 
       {/* Metric Cards Row */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "12px" }}>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+          gap: "12px",
+        }}
+      >
         {[
-          { label: "Live Requests", value: stats.total, color: "#0a84ff" },
+          { label: "Recent Requests", value: stats.total, color: "#0a84ff" },
           { label: "Successful", value: stats.success, color: "#30d158" },
           { label: "Faults", value: stats.errors, color: "#ff453a" },
           { label: "Rolling Latency", value: `${stats.avgLatency}ms`, color: "#ff9f0a" },
@@ -304,7 +394,6 @@ export function LiveRadarTab() {
                 fontSize: 11,
                 color: "#8e8e93",
                 marginTop: 4,
-                fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
                 textTransform: "uppercase",
                 letterSpacing: "0.05em",
                 fontWeight: 500,
@@ -317,8 +406,25 @@ export function LiveRadarTab() {
       </div>
 
       {/* Filter Row */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
-        <div style={{ display: "flex", gap: "4px", padding: "3px", borderRadius: "10px", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)" }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: "8px",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            gap: "4px",
+            padding: "3px",
+            borderRadius: "10px",
+            background: "rgba(255,255,255,0.04)",
+            border: "1px solid rgba(255,255,255,0.08)",
+          }}
+        >
           {[
             { id: "all", label: "All Events" },
             { id: "code", label: "Code Queries" },
@@ -344,8 +450,12 @@ export function LiveRadarTab() {
             </button>
           ))}
         </div>
-        <div style={{ fontSize: "11px", color: "#636366" }}>
-          {isHovered ? "⏸ Scroll frozen (inspecting)" : "▶ Auto-streaming latest"}
+        <div style={{ fontSize: "11px", color: isPaused ? "#ff9f0a" : "#636366", fontWeight: 500 }}>
+          {isPaused
+            ? `⏸ Stream paused for inspection${
+                queuedEvents.length > 0 ? ` (${queuedEvents.length} new queued)` : ""
+              }`
+            : "▶ Live syncing across all Vercel Edge/Node instances (2.5s)"}
         </div>
       </div>
 
@@ -358,7 +468,7 @@ export function LiveRadarTab() {
           borderRadius: "14px",
           border: "1px solid rgba(255,255,255,0.08)",
           overflow: "hidden",
-          maxHeight: "520px",
+          maxHeight: "560px",
           display: "flex",
           flexDirection: "column",
         }}
@@ -372,12 +482,11 @@ export function LiveRadarTab() {
             color: "#636366",
             textTransform: "uppercase",
             letterSpacing: "0.05em",
-            fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
             display: "flex",
             justifyContent: "space-between",
           }}
         >
-          <span>Real-Time Activity Stream</span>
+          <span>Real-Time Activity Stream (Click row to inspect payload)</span>
           <span>{filteredEvents.length} events displayed</span>
         </div>
 
@@ -389,151 +498,189 @@ export function LiveRadarTab() {
                 textAlign: "center",
                 color: "#636366",
                 fontSize: 14,
-                fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
               }}
             >
               <div style={{ fontSize: 36, marginBottom: 12 }}>📡</div>
-              <div style={{ color: "#e5e5ea", fontWeight: 500 }}>Live Radar Standby</div>
+              <div style={{ color: "#e5e5ea", fontWeight: 500 }}>Live Radar Ready</div>
               <div style={{ fontSize: 12, marginTop: 6, color: "#636366" }}>
-                Queries executed by TITAN will stream here instantly via Server-Sent Events.
+                Queries executed by TITAN or Playground appear here automatically across all serverless instances.
               </div>
             </div>
           ) : (
-            filteredEvents.map((event, idx) => (
-              <div
-                key={event.id || idx}
-                style={{
-                  padding: "12px 18px",
-                  borderBottom: "1px solid rgba(255,255,255,0.04)",
-                  display: "flex",
-                  alignItems: "flex-start",
-                  gap: "14px",
-                  background: idx === 0 ? "rgba(10,132,255,0.06)" : "transparent",
-                  transition: "background 0.3s",
-                }}
-              >
+            filteredEvents.map((ev) => {
+              const isOk = ev.success !== false;
+              const pIcon = providerIcon[(ev.provider || "").toLowerCase()] || "◈";
+              const mColor = modeColor[(ev.mode || "").toLowerCase()] || "#98989e";
+              const isExpanded = expandedEventId === ev.id;
+
+              return (
                 <div
+                  key={ev.id}
+                  onClick={() => setExpandedEventId(isExpanded ? null : ev.id)}
                   style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: "8px",
-                    background: "rgba(255,255,255,0.06)",
-                    border: "1px solid rgba(255,255,255,0.08)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 15,
-                    flexShrink: 0,
+                    padding: "12px 16px",
+                    borderBottom: "1px solid rgba(255,255,255,0.05)",
+                    background: !isOk ? "rgba(255,69,58,0.06)" : "transparent",
+                    cursor: "pointer",
                   }}
                 >
-                  {providerIcon[event.provider || ""] || "◌"}
-                </div>
-
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                    <span
-                      style={{
-                        fontSize: 13,
-                        fontWeight: 600,
-                        color: "#e5e5ea",
-                        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
-                        textTransform: "capitalize",
-                      }}
-                    >
-                      {event.provider || event.type}
-                    </span>
-                    {event.mode && (
-                      <span
-                        style={{
-                          fontSize: 10,
-                          padding: "2px 7px",
-                          borderRadius: "5px",
-                          background: `${modeColor[event.mode] || "#98989e"}22`,
-                          color: modeColor[event.mode] || "#98989e",
-                          fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
-                          textTransform: "uppercase",
-                          letterSpacing: "0.05em",
-                          fontWeight: 700,
-                        }}
-                      >
-                        {event.mode}
-                      </span>
-                    )}
-                    <span
-                      style={{
-                        fontSize: 10,
-                        padding: "2px 7px",
-                        borderRadius: "5px",
-                        background:
-                          event.success !== false
-                            ? "rgba(48,209,88,0.15)"
-                            : "rgba(255,69,58,0.15)",
-                        color: event.success !== false ? "#30d158" : "#ff453a",
-                        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif",
-                        fontWeight: 700,
-                      }}
-                    >
-                      {event.success !== false ? "SUCCESS" : "FAULT"}
-                    </span>
-                  </div>
-
                   <div
                     style={{
-                      fontSize: 12,
-                      color: "#8e8e93",
-                      marginTop: 4,
-                      fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Mono', 'Monaco', monospace",
                       display: "flex",
-                      gap: "14px",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "12px",
                       flexWrap: "wrap",
                     }}
                   >
-                    {event.model && <span>{event.model}</span>}
-                    {event.latency_ms !== undefined && (
-                      <span style={{ color: "#ff9f0a" }}>{event.latency_ms}ms</span>
-                    )}
-                    {event.tokens && (
-                      <span style={{ color: "#0a84ff" }}>{event.tokens.total} tokens</span>
-                    )}
-                    {event.reg_key && (
-                      <span style={{ color: "#636366" }}>
-                        key:{event.reg_key === "anonymous" ? "anon" : `${event.reg_key.slice(0, 4)}…`}
+                    <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                      <span
+                        style={{
+                          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          fontSize: 11,
+                          color: "#8e8e93",
+                        }}
+                      >
+                        {formatTime(ev.timestamp)}
                       </span>
-                    )}
+
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: "50%",
+                          background: isOk ? "#30d158" : "#ff453a",
+                          display: "inline-block",
+                        }}
+                      />
+
+                      {ev.mode && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            textTransform: "uppercase",
+                            padding: "2px 8px",
+                            borderRadius: "6px",
+                            background: `${mColor}22`,
+                            color: mColor,
+                            border: `1px solid ${mColor}44`,
+                          }}
+                        >
+                          {ev.mode}
+                        </span>
+                      )}
+
+                      {ev.provider && (
+                        <span
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "#f5f5f7",
+                          }}
+                        >
+                          {pIcon} {ev.provider}{" "}
+                          {ev.model && (
+                            <span style={{ color: "#8e8e93", fontWeight: 400, fontSize: 12 }}>
+                              ({ev.model})
+                            </span>
+                          )}
+                        </span>
+                      )}
+
+                      {ev.reg_key && (
+                        <span
+                          style={{
+                            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            fontSize: 11,
+                            padding: "2px 7px",
+                            borderRadius: "5px",
+                            background: "rgba(255,255,255,0.05)",
+                            color: "#aeaeb2",
+                          }}
+                        >
+                          Key: {ev.reg_key}
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                      {ev.tokens && (
+                        <span
+                          style={{
+                            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            fontSize: 11,
+                            color: "#8e8e93",
+                          }}
+                        >
+                          {ev.tokens.total.toLocaleString()} tok
+                        </span>
+                      )}
+
+                      {typeof ev.latency_ms === "number" && (
+                        <span
+                          style={{
+                            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color:
+                              ev.latency_ms < 1200
+                                ? "#30d158"
+                                : ev.latency_ms < 3500
+                                ? "#ff9f0a"
+                                : "#ff453a",
+                          }}
+                        >
+                          {ev.latency_ms}ms
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {event.message && (
-                    <div style={{ fontSize: 11, color: "#a1a1aa", marginTop: 4 }}>
-                      {event.message}
-                    </div>
-                  )}
-
-                  {event.error && (
+                  {(ev.error || ev.message) && (
                     <div
                       style={{
-                        fontSize: 11,
-                        color: "#ff453a",
-                        marginTop: 4,
-                        fontFamily: "monospace",
+                        marginTop: 6,
+                        fontSize: 12,
+                        color: isOk ? "#98989e" : "#ff6961",
                       }}
                     >
-                      {event.error}
+                      {ev.error || ev.message}
+                    </div>
+                  )}
+
+                  {isExpanded && (ev.promptPreview || ev.responsePreview) && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: "10px 12px",
+                        borderRadius: "10px",
+                        background: "rgba(255,255,255,0.04)",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                        fontSize: 11,
+                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        color: "#d1d1d6",
+                        display: "grid",
+                        gap: "8px",
+                      }}
+                    >
+                      {ev.promptPreview && (
+                        <div>
+                          <div style={{ color: "#8e8e93", marginBottom: 2 }}>PROMPT PREVIEW:</div>
+                          <div style={{ whiteSpace: "pre-wrap" }}>{ev.promptPreview}</div>
+                        </div>
+                      )}
+                      {ev.responsePreview && (
+                        <div>
+                          <div style={{ color: "#30d158", marginBottom: 2 }}>RESPONSE PREVIEW:</div>
+                          <div style={{ whiteSpace: "pre-wrap" }}>{ev.responsePreview}</div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-
-                <div
-                  style={{
-                    fontSize: 11,
-                    color: "#636366",
-                    flexShrink: 0,
-                    fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Mono', 'Monaco', monospace",
-                  }}
-                >
-                  {formatTime(event.timestamp)}
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

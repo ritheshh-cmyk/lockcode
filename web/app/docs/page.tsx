@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 
 const diagrams = [
@@ -37,58 +37,76 @@ const diagrams = [
     TI -->|Humanized Keystroke Injection| Target["Target Editor / Browser"]`,
   },
   {
-    title: "2 · Multi-Tier Cascade & Session Circuit Breaker",
-    description: "Instant failover logic protecting against Campus Wi-Fi DPI and Rate Limits.",
+    title: "2 · Centralized Vercel Brain Cascade & Circuit Breaker",
+    description: "Server-side multi-provider routing, automatic 429 backoff, and campus Wi-Fi DPI bypass.",
     code: `flowchart TD
-    REQ([Request Triggered: F5 or Alt+Y]) --> C1{Circuit Breaker Open?}
-    C1 -->|Yes: Campus Blocked| T2["Direct Route: Tier 2 (Vercel Bridge)"]
-    C1 -->|No| T1["Tier 1: Direct Gemini (3.5s fail-fast)"]
-    T1 -->|HTTP 200 OK| SUCCESS([Deliver Code])
-    T1 -->|HTTP 403 / 429 / Timeout| TRIP["Trip Circuit Breaker (campus_blocked=True)"]
-    TRIP --> T2
-    T2 -->|Vercel Key Pool| G_SERVER["Server-Side Gemini"]
-    G_SERVER -->|HTTP 200| SUCCESS
-    G_SERVER -->|Server Rate Limit 429| GROQ_SERVER["Server-Side Groq Llama-3.3-70B"]
-    GROQ_SERVER -->|300 tok/sec| SUCCESS
-    GROQ_SERVER -->|Failed| NV_SERVER["Server-Side NVIDIA Backup"]
-    NV_SERVER --> SUCCESS`,
+    REQ([TITAN Client: F5 Code or F4/F8 Batch MCQ]) --> VB["Vercel Edge AI Bridge (/api/bridge/generate)"]
+    VB --> AUTH{License & Secret Valid?}
+    AUTH -->|Revoked/Expired| KILL([Remote Killswitch 403])
+    AUTH -->|Valid| SYS["Resolve Mode System Prompt + {language}"]
+    SYS --> P1{Primary Provider Healthy?}
+    P1 -->|HTTP 200| SUCCESS([Deliver Clean Output — up to 8,192 Tokens])
+    P1 -->|HTTP 429 / Timeout| CB["Trip 60s Provider Backoff in Supabase"]
+    CB --> P2["Automatic Failover: Secondary Pool (Gemini / Groq / NIM / OpenRouter)"]
+    P2 --> SUCCESS`,
   },
   {
     title: "3 · Hardware Security & RAM-Only Secret Model",
     description: "Protection against memory dumps, process inspection, and disk forensics.",
     code: `flowchart TD
     subgraph DISK["❌ Zero Disk Residue"]
-        D1["No Keys in INI Files"]
+        D1["No Keys Required on Disk"]
         D2["No Keys in CLI Arguments"]
         D3["No Keys in Environment Variables"]
     end
     subgraph MEMORY["🛡️ Volatile Protected Memory"]
-        M1["Keys Injected via Anonymous Stdin Pipe"]
+        M1["Session Injected via Anonymous Stdin Pipe"]
         M2["Volatile RAM Storage (Cleared on Process Exit)"]
-        M3["Hardware Locked (Machine ID + SHA-256)"]
-        M4["WDA_EXCLUDEFROMCAPTURE (Hidden from Screen Recording)"]
+        M3["Atomic Hardware Lock (Machine ID + SHA-256)"]
+        M4["WDA_EXCLUDEFROMCAPTURE (Hidden from Screen Capture)"]
     end
     DISK --> MEMORY`,
   },
 ];
 
 const hotkeys = [
-  { key: "F5", name: "Capture & Solve Code", desc: "Extracts foreground editor problem text and streams compilable solution.", badge: "Coding" },
-  { key: "Alt + Y", name: "MCQ Solver", desc: "Extracts question & choices and outputs the exact correct answer label.", badge: "MCQ" },
-  { key: "F6", name: "Type Next Line", desc: "Humanized keystroke simulation line-by-line with dynamic pauses.", badge: "Typing" },
-  { key: "F9", name: "Type Full Solution", desc: "Simulates continuous human typing (38ms character delay, 60ms line pause).", badge: "Typing" },
-  { key: "F2", name: "Toggle HUD Overlay", desc: "Instantly shows or hides the floating answer window.", badge: "Stealth" },
-  { key: "Alt + T", name: "Emergency Memory Wipe", desc: "Immediately wipes credentials from RAM and terminates process.", badge: "Security" },
+  { key: "F5 / ..c", name: "Capture & Solve Code", desc: "Extracts coding problem (MSAA/UIA + GDI vision fallback) and generates compilable solution.", badge: "Coding" },
+  { key: "F4 / F8 / ..m", name: "Batch MCQ Solver", desc: "Solves 1 to 25+ questions in order, queues answers, and moves cursor to Q1.", badge: "MCQ Batch" },
+  { key: "F7 / ..n", name: "Next Queued Answer", desc: "Advances through queued MCQ batch answers (Q2 → Q3 → Q4...) with zero latency.", badge: "Queue" },
+  { key: "F6 / ..o", name: "Calibrate / Line Type", desc: "Calibrates option coordinates in MCQ mode or types next line in Code mode.", badge: "Controls" },
+  { key: "F2 / ..v", name: "Toggle Stealth HUD", desc: "Instantly shows or hides the capture-excluded floating answer overlay.", badge: "Stealth" },
+  { key: "F9", name: "Type Full Solution", desc: "Streams complete solution with humanized cadence and preserved indentation.", badge: "Typing" },
 ];
 
-const tiers = [
-  { provider: "Groq Cloud (Llama-3.3-70B)", role: "Ultra-Fast LPU Engine", latency: "~0.4s", status: "Active", color: "#30d158" },
-  { provider: "Google Gemini 2.5 Flash Pool", role: "High-Context Multimodal Pool", latency: "~1.1s", status: "Active", color: "#30d158" },
-  { provider: "DeepSeek / OpenAI / Anthropic", role: "Deep Reasoning & Architecture", latency: "~1.8s", status: "Active", color: "#0a84ff" },
-  { provider: "Custom / Self-Hosted", role: "Local Ollama / vLLM Fallback", latency: "Variable", status: "Configurable", color: "#bf5af2" },
+const defaultTiers = [
+  { provider: "Groq Cloud LPU Pool", role: "Ultra-Fast LPU Inference", latency: "Live", status: "Active", color: "#30d158" },
+  { provider: "Google Gemini 2.5 Flash Pool", role: "Multimodal Text + Vision Pool", latency: "Live", status: "Active", color: "#30d158" },
+  { provider: "OpenRouter / DeepSeek / OpenAI / Anthropic", role: "Deep Reasoning & Failover", latency: "Live", status: "Active", color: "#0a84ff" },
+  { provider: "NVIDIA NIM / Custom vLLM", role: "High-Throughput Enterprise Pool", latency: "Configurable", status: "Standby", color: "#bf5af2" },
 ];
 
 export default function DocsPage() {
+  const [tiers, setTiers] = useState(defaultTiers);
+
+  useEffect(() => {
+    fetch("/api/bridge/generate")
+      .then((r) => r.json())
+      .then((data) => {
+        const liveList = data?.configured?.providers;
+        if (Array.isArray(liveList) && liveList.length > 0) {
+          setTiers(
+            liveList.map((p: { label?: string; provider?: string; model?: string; last_latency_ms?: number; priority?: number }) => ({
+              provider: `${p.label || p.provider} (${p.model})`,
+              role: `Priority #${p.priority ?? 1} (${String(p.provider || "").toUpperCase()})`,
+              latency: p.last_latency_ms && p.last_latency_ms > 0 ? `${p.last_latency_ms}ms` : "Ready",
+              status: "Active",
+              color: "#30d158",
+            }))
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
   useEffect(() => {
     const loadMermaid = () => {
       if ((window as any).mermaid) {

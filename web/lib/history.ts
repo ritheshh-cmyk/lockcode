@@ -45,8 +45,7 @@ function getSupabaseHeaders(): { url: string; headers: Record<string, string> } 
 }
 
 /**
- * Log a generation event and automatically enforce maximum 10 entries per user.
- * Older entries are pruned immediately.
+ * Log a generation event and enforce per-user rolling retention (top 20 per key).
  */
 export async function logRequestHistory(params: {
   reg_key?: string;
@@ -67,25 +66,24 @@ export async function logRequestHistory(params: {
   const prompt = (params.prompt || "").trim();
   const response = (params.response || "").trim();
   const mode = (params.mode || "code").toLowerCase();
-  const provider = params.provider || "gemini";
+  const provider = params.provider || "none";
   const model = params.model || "unknown";
   const latencyMs = params.latency_ms || 0;
   const status = params.status || "success";
 
   const pTokens = params.promptTokens ?? estimateTokens(prompt);
-  const cTokens = params.completionTokens ?? estimateTokens(response);
+  const cTokens = params.completionTokens ?? (response ? estimateTokens(response) : 0);
   const totalTokens = pTokens + cTokens;
 
   try {
-    // 1. Insert the new log entry
     const insertRes = await fetch(`${config.url}/rest/v1/request_history`, {
       method: "POST",
       headers: config.headers,
       body: JSON.stringify({
         reg_key: regKey,
         mode,
-        prompt: prompt.slice(0, 15000),
-        response: response.slice(0, 30000),
+        prompt: prompt.slice(0, 20000),
+        response: response.slice(0, 35000),
         provider,
         model,
         tokens_prompt: pTokens,
@@ -98,11 +96,10 @@ export async function logRequestHistory(params: {
     });
 
     if (!insertRes.ok) {
-      // Table may not exist yet or temporary DB issue
       return;
     }
 
-    // 2. Fetch existing records to enforce rotation (keep strictly top 10)
+    // Retain latest 20 entries per reg_key
     const selectRes = await fetch(
       `${config.url}/rest/v1/request_history?reg_key=eq.${encodeURIComponent(
         regKey
@@ -115,8 +112,8 @@ export async function logRequestHistory(params: {
 
     if (selectRes.ok) {
       const rows: Array<{ id: string }> = await selectRes.json();
-      if (rows && rows.length > 10) {
-        const excessIds = rows.slice(10).map((r) => `"${r.id}"`);
+      if (rows && rows.length > 20) {
+        const excessIds = rows.slice(20).map((r) => `"${r.id}"`);
         await fetch(
           `${config.url}/rest/v1/request_history?id=in.(${excessIds.join(",")})`,
           {
@@ -133,7 +130,7 @@ export async function logRequestHistory(params: {
 }
 
 /**
- * Retrieve the latest 10 requests and total token consumption for a user.
+ * Retrieve the latest requests and total token consumption for a user.
  */
 export async function getUserHistory(regKey: string): Promise<UserHistorySummary> {
   const key = (regKey || "").trim();
@@ -164,7 +161,7 @@ export async function getUserHistory(regKey: string): Promise<UserHistorySummary
     const res = await fetch(
       `${config.url}/rest/v1/request_history?reg_key=eq.${encodeURIComponent(
         key
-      )}&select=*&order=created_at.desc&limit=10`,
+      )}&select=*&order=created_at.desc&limit=20`,
       {
         headers: config.headers,
         cache: "no-store",
@@ -234,5 +231,83 @@ export async function getRecentSystemHistory(limit: number = 50): Promise<Reques
     return await res.json();
   } catch {
     return [];
+  }
+}
+
+/**
+ * Retrieve system history entries newer than `afterIso` for serverless-safe Live Radar streaming/polling.
+ */
+export async function getHistorySince(afterIso?: string, limit = 50): Promise<RequestLogEntry[]> {
+  const config = getSupabaseHeaders();
+  if (!config) return [];
+
+  try {
+    const filter = afterIso
+      ? `&created_at=gt.${encodeURIComponent(afterIso)}`
+      : "";
+    const res = await fetch(
+      `${config.url}/rest/v1/request_history?select=*${filter}&order=created_at.desc&limit=${limit}`,
+      {
+        headers: config.headers,
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) return [];
+    return await res.json();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Serverless-safe client presence derived from Supabase `request_history` + `licenses.activated_at`.
+ * Works reliably across isolated Vercel Lambda containers.
+ */
+export async function getServerlessClientPresence(): Promise<{
+  activeNow: string[];
+  activeToday: string[];
+  totalSeen: number;
+}> {
+  const config = getSupabaseHeaders();
+  if (!config) {
+    return { activeNow: [], activeToday: [], totalSeen: 0 };
+  }
+
+  try {
+    const now = Date.now();
+    const fiveMinAgo = new Date(now - 5 * 60_000).toISOString();
+    const dayAgo = new Date(now - 24 * 60 * 60_000).toISOString();
+
+    const res = await fetch(
+      `${config.url}/rest/v1/request_history?select=reg_key,created_at&created_at=gte.${encodeURIComponent(
+        dayAgo
+      )}&order=created_at.desc&limit=500`,
+      {
+        headers: config.headers,
+        cache: "no-store",
+      }
+    );
+
+    const activeNowSet = new Set<string>();
+    const activeTodaySet = new Set<string>();
+
+    if (res.ok) {
+      const rows: Array<{ reg_key: string; created_at: string }> = await res.json();
+      for (const row of rows) {
+        if (!row.reg_key || row.reg_key === "anonymous") continue;
+        activeTodaySet.add(row.reg_key);
+        if (row.created_at >= fiveMinAgo) {
+          activeNowSet.add(row.reg_key);
+        }
+      }
+    }
+
+    return {
+      activeNow: Array.from(activeNowSet),
+      activeToday: Array.from(activeTodaySet),
+      totalSeen: activeTodaySet.size,
+    };
+  } catch {
+    return { activeNow: [], activeToday: [], totalSeen: 0 };
   }
 }

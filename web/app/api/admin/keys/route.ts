@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
+import { verifyAdminRequest } from "@/lib/admin-auth";
 
 export async function GET(req: NextRequest) {
-  // ── Admin token check ──
-  const adminToken = req.headers.get("x-admin-token");
-  if (adminToken !== process.env.ADMIN_TOKEN) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

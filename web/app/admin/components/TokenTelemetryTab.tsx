@@ -41,6 +41,7 @@ export function TokenTelemetryTab({ licenses }: TokenTelemetryTabProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
+  const hasAutoExpandedRef = React.useRef(false);
 
   useEffect(() => {
     if (licenses.length > 0 && !selectedKey) {
@@ -54,15 +55,19 @@ export function TokenTelemetryTab({ licenses }: TokenTelemetryTabProps) {
       if (viewScope === "global") {
         const records = await getGlobalTelemetry(50);
         setGlobalRequests(records || []);
-        if (records?.length > 0 && !expandedId) {
+        if (records?.length > 0 && !hasAutoExpandedRef.current) {
+          hasAutoExpandedRef.current = true;
           setExpandedId(records[0].id);
         }
       } else if (selectedKey) {
-        const res = await fetch(`/api/history?reg_key=${encodeURIComponent(selectedKey)}`);
+        const res = await fetch(`/api/history?reg_key=${encodeURIComponent(selectedKey)}`, {
+          credentials: "include",
+        });
         const data = await res.json();
         if (data.success && data.data) {
           setHistoryData(data.data);
-          if (data.data.requests?.length > 0 && !expandedId) {
+          if (data.data.requests?.length > 0 && !hasAutoExpandedRef.current) {
+            hasAutoExpandedRef.current = true;
             setExpandedId(data.data.requests[0].id);
           }
         }
@@ -72,7 +77,7 @@ export function TokenTelemetryTab({ licenses }: TokenTelemetryTabProps) {
     } finally {
       setLoading(false);
     }
-  }, [viewScope, selectedKey, expandedId]);
+  }, [viewScope, selectedKey]);
 
   useEffect(() => {
     loadData();

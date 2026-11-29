@@ -1,22 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserHistory, getRecentSystemHistory } from "@/lib/history";
+import { verifyAdminRequest } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const regKey = searchParams.get("reg_key") || searchParams.get("key") || "";
-  const adminToken = req.headers.get("x-admin-token") || searchParams.get("token") || searchParams.get("admin_token");
-  const appSecret = req.headers.get("x-app-secret");
+  const regKey = (searchParams.get("reg_key") || searchParams.get("key") || "").trim();
+  const wantsGlobal =
+    searchParams.get("global") === "true" || searchParams.get("all") === "true";
 
-  const expectedToken = process.env.ADMIN_TOKEN || "lockapp-admin-token-2026";
-  const expectedSecret = process.env.APP_SECRET || "lockapp-secret-2026";
+  const isAdmin = await verifyAdminRequest(req);
 
-  const isAdmin = adminToken === expectedToken || appSecret === expectedSecret;
-
-  // If asking for global/system overview
-  if (searchParams.get("global") === "true" || searchParams.get("all") === "true" || (!regKey && isAdmin)) {
-    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "50")));
+  if (wantsGlobal || (!regKey && isAdmin)) {
+    if (!isAdmin) {
+      return NextResponse.json(
+        { success: false, error: "Unauthorized: Admin authentication required for global history" },
+        { status: 401 }
+      );
+    }
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "50", 10)));
     const recent = await getRecentSystemHistory(limit);
     return NextResponse.json({
       success: true,
@@ -25,7 +28,6 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // If a specific user reg_key is requested
   if (regKey) {
     const history = await getUserHistory(regKey);
     return NextResponse.json({
@@ -48,7 +50,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: false, error: "Invalid JSON" }, { status: 400 });
   }
 
-  const regKey = body.reg_key || "";
+  const regKey = (body.reg_key || "").trim();
   if (!regKey) {
     return NextResponse.json({ success: false, error: "reg_key is required" }, { status: 400 });
   }

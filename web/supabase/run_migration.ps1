@@ -1,5 +1,10 @@
-$SUPABASE_URL  = "https://swdojmsuznofynwgssxs.supabase.co"
-$SERVICE_KEY   = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN3ZG9qbXN1em5vZnlud2dzc3hzIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3NzgyNjU5OSwiZXhwIjoyMDkzNDAyNTk5fQ.n_TZ3gA_tYTr-E8cvU5-F2ORoHDcZiQLnGOhReZx_54"
+﻿$SUPABASE_URL  = $env:NEXT_PUBLIC_SUPABASE_URL
+$SERVICE_KEY   = $env:SUPABASE_SERVICE_ROLE_KEY
+
+if (-not $SUPABASE_URL -or -not $SERVICE_KEY) {
+    Write-Error "Please set NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY environment variables first."
+    exit 1
+}
 
 $headers = @{
     "apikey"        = $SERVICE_KEY

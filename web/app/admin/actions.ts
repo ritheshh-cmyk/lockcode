@@ -3,6 +3,11 @@
 import { revalidatePath } from "next/cache";
 
 import { supabaseAdmin } from "@/lib/supabase";
+import {
+  setAdminSessionCookie,
+  clearAdminSessionCookie,
+  hasValidAdminSessionCookie,
+} from "@/lib/admin-auth";
 
 // ── Auth ────────────────────────────────────────────────────
 
@@ -13,6 +18,8 @@ export async function verifyAdminPassword(password: string): Promise<boolean> {
   const hashArray = Array.from(new Uint8Array(hashBuffer));
   const candidateHash = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
 
+  let matched = false;
+
   // 1️⃣ Primary: Supabase admin_config table
   try {
     const { data: row, error } = await supabaseAdmin
@@ -20,14 +27,36 @@ export async function verifyAdminPassword(password: string): Promise<boolean> {
       .select("value")
       .eq("key", "admin_password_hash")
       .single();
-    if (!error && row) return candidateHash === row.value;
-  } catch { /* table may not exist yet */ }
+    if (!error && row) {
+      matched = candidateHash === row.value;
+    }
+  } catch {
+    /* table may not exist yet */
+  }
 
   // 2️⃣ Fallback: env var hash
-  if (process.env.ADMIN_PASSWORD_HASH) return candidateHash === process.env.ADMIN_PASSWORD_HASH;
+  if (!matched && process.env.ADMIN_PASSWORD_HASH) {
+    matched = candidateHash === process.env.ADMIN_PASSWORD_HASH;
+  }
 
   // 3️⃣ Last resort: plain text env var
-  return password === process.env.ADMIN_PASSWORD;
+  if (!matched && process.env.ADMIN_PASSWORD) {
+    matched = password === process.env.ADMIN_PASSWORD;
+  }
+
+  if (matched) {
+    await setAdminSessionCookie();
+  }
+
+  return matched;
+}
+
+export async function checkAdminSession(): Promise<boolean> {
+  return await hasValidAdminSessionCookie();
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await clearAdminSessionCookie();
 }
 
 
@@ -815,11 +844,18 @@ export async function createBulkLicenses(
   count: number,
   trialDays: number,
   label: string,
-  model: string = "all"
-): Promise<{ created: number; keys: string[]; error?: string }> {
+  model: string = "all",
+  language: string = "Java"
+): Promise<{ created: number; keys: string[]; expires_at?: string; error?: string }> {
   try {
     const keys: string[] = [];
-    const rows: Array<{ reg_key: string; label: string | null; expires_at: string; model: string }> = [];
+    const rows: Array<{
+      reg_key: string;
+      label: string | null;
+      expires_at: string;
+      model: string;
+      language: string;
+    }> = [];
     const expires_at = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000).toISOString();
 
     const existingKeys = new Set<string>();
@@ -833,23 +869,29 @@ export async function createBulkLicenses(
       if (!existingKeys.has(key)) {
         existingKeys.add(key);
         keys.push(key);
-        rows.push({ reg_key: key, label: label || null, expires_at, model: model || "all" });
+        rows.push({
+          reg_key: key,
+          label: label || null,
+          expires_at,
+          model: model || "all",
+          language: language || "Java",
+        });
       }
     }
 
     const { error } = await supabaseAdmin.from("licenses").insert(rows);
     if (error) return { created: 0, keys: [], error: error.message };
     revalidatePath("/admin");
-    return { created: rows.length, keys };
+    return { created: rows.length, keys, expires_at };
   } catch (e: any) {
     return { created: 0, keys: [], error: e?.message ?? "Unknown error" };
   }
 }
 
-// ── Routing Strategy Management ──────────────────────────────────────────────
+// ── Routing Strategy & System Prompt Management ──────────────────────────────
 
 export interface RoutingConfig {
-  strategy: "waterfall" | "weighted" | "round_robin";
+  strategy: "waterfall" | "weighted" | "round_robin" | "lowest_latency";
   preferredCodeProvider: string;
   preferredMcqProvider: string;
 }
@@ -869,11 +911,15 @@ export async function getRoutingStrategy(): Promise<RoutingConfig> {
         preferredMcqProvider: map["preferred_mcq_provider"] || "auto",
       };
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return { strategy: "waterfall", preferredCodeProvider: "auto", preferredMcqProvider: "auto" };
 }
 
-export async function saveRoutingStrategy(config: RoutingConfig): Promise<{ success: boolean; error?: string }> {
+export async function saveRoutingStrategy(
+  config: RoutingConfig
+): Promise<{ success: boolean; error?: string }> {
   try {
     const rows = [
       { key: "routing_strategy", value: config.strategy },
@@ -881,15 +927,154 @@ export async function saveRoutingStrategy(config: RoutingConfig): Promise<{ succ
       { key: "preferred_mcq_provider", value: config.preferredMcqProvider },
     ];
     for (const row of rows) {
-      await supabaseAdmin
-        .from("admin_config")
-        .upsert(row, { onConflict: "key" });
+      await supabaseAdmin.from("admin_config").upsert(row, { onConflict: "key" });
     }
     const { invalidateRoutingCache } = await import("@/lib/brain");
     invalidateRoutingCache();
     return { success: true };
   } catch (e: any) {
     return { success: false, error: e?.message ?? "Failed to save routing config" };
+  }
+}
+
+export interface SystemPromptsConfig {
+  codePrompt: string;
+  mcqPrompt: string;
+  explainPrompt: string;
+  overrideClientPrompt: boolean;
+  defaults: {
+    code: string;
+    mcq: string;
+    explain: string;
+  };
+}
+
+export async function getSystemPromptsConfig(): Promise<SystemPromptsConfig> {
+  const { DEFAULT_SYSTEM_PROMPTS } = await import("@/lib/brain");
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("admin_config")
+      .select("key, value")
+      .in("key", [
+        "system_prompt_code",
+        "system_prompt_mcq",
+        "system_prompt_explain",
+        "override_client_prompt",
+      ]);
+
+    const map: Record<string, string> = {};
+    if (!error && data) {
+      for (const row of data) map[row.key] = row.value;
+    }
+
+    return {
+      codePrompt: map["system_prompt_code"] || DEFAULT_SYSTEM_PROMPTS.code,
+      mcqPrompt: map["system_prompt_mcq"] || DEFAULT_SYSTEM_PROMPTS.mcq,
+      explainPrompt: map["system_prompt_explain"] || DEFAULT_SYSTEM_PROMPTS.explain,
+      overrideClientPrompt: map["override_client_prompt"] === "true",
+      defaults: DEFAULT_SYSTEM_PROMPTS,
+    };
+  } catch {
+    return {
+      codePrompt: DEFAULT_SYSTEM_PROMPTS.code,
+      mcqPrompt: DEFAULT_SYSTEM_PROMPTS.mcq,
+      explainPrompt: DEFAULT_SYSTEM_PROMPTS.explain,
+      overrideClientPrompt: false,
+      defaults: DEFAULT_SYSTEM_PROMPTS,
+    };
+  }
+}
+
+export async function saveSystemPromptsConfig(params: {
+  codePrompt: string;
+  mcqPrompt: string;
+  explainPrompt: string;
+  overrideClientPrompt: boolean;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const rows = [
+      { key: "system_prompt_code", value: params.codePrompt.trim() },
+      { key: "system_prompt_mcq", value: params.mcqPrompt.trim() },
+      { key: "system_prompt_explain", value: params.explainPrompt.trim() },
+      { key: "override_client_prompt", value: params.overrideClientPrompt ? "true" : "false" },
+    ];
+    for (const row of rows) {
+      const { error } = await supabaseAdmin
+        .from("admin_config")
+        .upsert(row, { onConflict: "key" });
+      if (error) return { success: false, error: error.message };
+    }
+    const { invalidateRoutingCache } = await import("@/lib/brain");
+    invalidateRoutingCache();
+    return { success: true };
+  } catch (e: any) {
+    return { success: false, error: e?.message ?? "Failed to save system prompts" };
+  }
+}
+
+export async function runPlaygroundSimulation(params: {
+  prompt: string;
+  systemPrompt?: string;
+  mode: "code" | "mcq" | "explain";
+  language: string;
+  regKey: string;
+}): Promise<{
+  success: boolean;
+  error?: string;
+  killswitch?: boolean;
+  data?: Record<string, unknown>;
+}> {
+  try {
+    const cleanKey = (params.regKey || "anonymous").trim();
+    if (cleanKey !== "anonymous") {
+      const { validateLicenseKey } = await import("@/lib/license-validator");
+      const licenseErr = await validateLicenseKey(cleanKey);
+      if (licenseErr) {
+        return {
+          success: false,
+          killswitch: true,
+          error: `License validation failed: ${licenseErr}`,
+        };
+      }
+    }
+
+    const { executeBrainQuery } = await import("@/lib/brain");
+    const customSys = (params.systemPrompt || "").trim();
+    const res = await executeBrainQuery({
+      prompt: params.prompt,
+      systemPrompt: customSys || undefined,
+      forceCustomPrompt: Boolean(customSys),
+      mode: params.mode,
+      language: params.language,
+      regKey: cleanKey,
+    });
+
+    if (!res.success) {
+      return {
+        success: false,
+        error: res.error || "Execution failed across all Brain providers",
+        data: { failoverHistory: res.failoverHistory, latency_ms: res.latency_ms },
+      };
+    }
+
+    return {
+      success: true,
+      data: {
+        success: true,
+        text: res.text,
+        provider: res.provider,
+        model: res.model,
+        mode: params.mode,
+        systemPromptUsed: res.systemPromptUsed,
+        latency_ms: res.latency_ms,
+        tokens: res.tokens,
+        candidates: res.candidates,
+        choices: res.choices,
+        failoverHistory: res.failoverHistory,
+      },
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message ?? "Simulation failed" };
   }
 }
 
@@ -944,6 +1129,7 @@ export async function triggerHealthAudit(): Promise<{
     const { data: providers, error } = await supabaseAdmin
       .from("ai_providers")
       .select("*")
+      .eq("is_active", true)
       .order("priority", { ascending: true });
 
     if (error || !providers) return { success: false, auditedCount: 0, healthyCount: 0, results: [], error: error?.message };
@@ -1002,8 +1188,19 @@ export async function getActiveClientPresence(): Promise<{
   totalSeen: number;
 }> {
   try {
-    const { getClientPresenceSummary } = await import("@/lib/watcher");
-    return getClientPresenceSummary();
+    const [{ getClientPresenceSummary }, { getServerlessClientPresence }] = await Promise.all([
+      import("@/lib/watcher"),
+      import("@/lib/history"),
+    ]);
+    const local = getClientPresenceSummary();
+    const db = await getServerlessClientPresence();
+    const activeNow = Array.from(new Set([...db.activeNow, ...local.activeNow]));
+    const activeToday = Array.from(new Set([...db.activeToday, ...local.activeToday]));
+    return {
+      activeNow,
+      activeToday,
+      totalSeen: Math.max(db.totalSeen, local.totalSeen, activeToday.length),
+    };
   } catch {
     return { activeNow: [], activeToday: [], totalSeen: 0 };
   }
@@ -1011,12 +1208,33 @@ export async function getActiveClientPresence(): Promise<{
 
 export async function simulateChaosFailure(
   providerId: string,
-  durationMs = 60_000
+  durationMs = 45_000
 ): Promise<{ success: boolean; message: string }> {
   try {
-    const { triggerSimulatedFailure } = await import("@/lib/watcher");
+    const backoffUntil = new Date(Date.now() + durationMs).toISOString();
+    const { error } = await supabaseAdmin
+      .from("ai_providers")
+      .update({
+        rate_limited_until: backoffUntil,
+        last_error: "Simulated Chaos Outage (HTTP 429) - Automatic failover engaged",
+      })
+      .eq("id", providerId);
+
+    if (error) {
+      return { success: false, message: error.message };
+    }
+
+    const [{ triggerSimulatedFailure }, { invalidateProvidersCache }] = await Promise.all([
+      import("@/lib/watcher"),
+      import("@/lib/brain"),
+    ]);
     triggerSimulatedFailure(providerId, durationMs);
-    return { success: true, message: `Simulated 429 outage active for ${Math.round(durationMs / 1000)}s` };
+    invalidateProvidersCache();
+
+    return {
+      success: true,
+      message: `Simulated 429 outage active across all edge nodes for ${Math.round(durationMs / 1000)}s`,
+    };
   } catch (e: any) {
     return { success: false, message: e?.message ?? "Failed to simulate outage" };
   }

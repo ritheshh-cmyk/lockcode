@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getActiveProviders, AIProviderRecord, getUserAllottedProvider, executeBrainQuery } from "@/lib/brain";
+import {
+  getActiveProviders,
+  AIProviderRecord,
+  getUserLicenseMeta,
+  getRoutingConfig,
+  resolveEffectiveSystemPrompt,
+  executeBrainQuery,
+} from "@/lib/brain";
 import { sanitizePrompt } from "@/lib/sanitize";
 import { validateLicenseKey } from "@/lib/license-validator";
 
@@ -8,53 +15,85 @@ export const maxDuration = 60;
 
 /**
  * Universal Streaming Gateway
- * Dynamically resolves the highest-priority active provider in the Brain vault
- * and pipes real-time SSE tokens to the TITAN desktop client.
+ * Resolves the effective mode-specific systemPrompt and streams SSE tokens from active Brain providers.
  */
 export async function POST(req: NextRequest) {
-  // 1. Secret authentication
   const appSecret = req.headers.get("x-app-secret");
   const expectedSecret = process.env.APP_SECRET || "lockapp-secret-2026";
   if (!appSecret || appSecret !== expectedSecret) {
     return new NextResponse("Unauthorized", { status: 401 });
   }
 
-  // 2. Parse request
-  let body: { prompt?: string; question?: string; systemPrompt?: string; model?: string; regKey?: string; reg_key?: string; mode?: string };
+  let body: {
+    prompt?: string;
+    question?: string;
+    systemPrompt?: string;
+    language?: string;
+    optionsCount?: number;
+    model?: string;
+    regKey?: string;
+    reg_key?: string;
+    mode?: string;
+  };
   try {
     body = await req.json();
   } catch {
     return new NextResponse("Invalid JSON", { status: 400 });
   }
 
-  const regKey = (body.regKey || body.reg_key || req.headers.get("x-reg-key") || "anonymous").trim();
+  const regKey = (
+    body.regKey ||
+    body.reg_key ||
+    req.headers.get("x-reg-key") ||
+    "anonymous"
+  ).trim();
 
-  // 3. Per-query license validation (payload-bound instant killswitch)
   const licenseError = await validateLicenseKey(regKey);
   if (licenseError) {
     return NextResponse.json(
-      { success: false, error: `License validation failed: ${licenseError}`, killswitch: true },
+      {
+        success: false,
+        error: `License validation failed: ${licenseError}`,
+        killswitch: true,
+      },
       { status: 403 }
     );
   }
 
-  const userPrompt = sanitizePrompt((body.prompt || body.question || "").trim());
+  const mode = (body.mode || "code").toLowerCase();
+  const userPrompt = sanitizePrompt((body.prompt || body.question || "").trim(), mode);
   if (!userPrompt) {
     return new NextResponse("Prompt is required", { status: 400 });
   }
 
-  const systemPrompt = (body.systemPrompt || "").trim();
+  const [allProviders, routingConfig, licenseMeta] = await Promise.all([
+    getActiveProviders(),
+    getRoutingConfig(),
+    getUserLicenseMeta(regKey),
+  ]);
 
-  // 4. Resolve active providers from Brain with user license allotment
-  let providers = await getActiveProviders();
-  const allottedModel = await getUserAllottedProvider(regKey);
+  const effectiveLanguage =
+    (body.language && body.language.trim()) || licenseMeta.language || "Java";
+
+  const systemPrompt = resolveEffectiveSystemPrompt({
+    mode,
+    clientSystemPrompt: body.systemPrompt,
+    language: effectiveLanguage,
+    optionsCount: body.optionsCount,
+    config: routingConfig,
+  });
+
+  let providers = allProviders;
+  const allottedModel = licenseMeta.model;
   if (allottedModel && allottedModel !== "all" && allottedModel !== "auto") {
     const byId = providers.filter((p) => p.id.toLowerCase() === allottedModel);
     if (byId.length > 0) {
       providers = byId;
     } else {
       const byFamily = providers.filter(
-        (p) => p.provider.toLowerCase() === allottedModel || p.model.toLowerCase().includes(allottedModel)
+        (p) =>
+          p.provider.toLowerCase() === allottedModel ||
+          p.model.toLowerCase().includes(allottedModel)
       );
       if (byFamily.length > 0) {
         providers = byFamily;
@@ -66,12 +105,13 @@ export async function POST(req: NextRequest) {
     return new NextResponse("No active AI providers configured in Brain", { status: 503 });
   }
 
-  // 4. Attempt streaming across active providers in cascade order
+  const now = new Date();
   for (const p of providers) {
+    if (p.rate_limited_until && new Date(p.rate_limited_until) > now) continue;
     try {
       const streamRes = await openProviderStream(p, userPrompt, systemPrompt, body.model);
       if (streamRes && streamRes.body) {
-        return new NextResponse(streamRes.body as any, {
+        return new NextResponse(streamRes.body as ReadableStream, {
           headers: {
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache, no-transform",
@@ -86,12 +126,14 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // 5. Ultimate Fallback: Synthesize SSE Stream via Brain Execution Engine
+  // Ultimate Fallback: Synthesize SSE Stream via Brain Execution Engine
   try {
     const brainRes = await executeBrainQuery({
       prompt: userPrompt,
       systemPrompt,
-      mode: body.mode || "code",
+      mode,
+      language: effectiveLanguage,
+      optionsCount: body.optionsCount,
       regKey,
     });
 
@@ -132,12 +174,14 @@ async function openProviderStream(
   modelOverride?: string
 ): Promise<Response | null> {
   const model = modelOverride || provider.model;
+  const pType = (provider.provider || "").toLowerCase();
+  const keys = provider.api_key
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+  if (keys.length === 0) return null;
 
-  // Gemini native SSE stream with pool rotation
-  if (provider.provider === "gemini") {
-    const keys = provider.api_key.split(",").map((k) => k.trim()).filter(Boolean);
-    if (keys.length === 0) return null;
-
+  if (pType === "gemini") {
     for (const key of keys) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -149,30 +193,57 @@ async function openProviderStream(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 8192 },
             ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
           }),
         });
 
         if (res.ok && res.body) return res;
       } catch {
-        // try next key in pool
+        // try next key
       }
     }
     return null;
   }
 
-  // OpenAI-compatible SSE stream (Groq, DeepSeek, OpenAI, Anthropic via bridge, Custom, OpenRouter)
-  let endpoint = provider.base_url;
-  if (!endpoint) {
-    if (provider.provider === "groq") endpoint = "https://api.groq.com/openai/v1/chat/completions";
-    else if (provider.provider === "deepseek") endpoint = "https://api.deepseek.com/chat/completions";
-    else if (provider.provider === "openai") endpoint = "https://api.openai.com/v1/chat/completions";
-    else if (provider.provider === "openrouter") endpoint = "https://openrouter.ai/api/v1/chat/completions";
-    else endpoint = "https://api.openai.com/v1/chat/completions";
+  if (pType === "anthropic") {
+    const endpoint = provider.base_url?.trim() || "https://api.anthropic.com/v1/messages";
+    for (const key of keys) {
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 8192,
+            stream: true,
+            ...(systemPrompt ? { system: systemPrompt } : {}),
+            messages: [{ role: "user", content: prompt }],
+          }),
+        });
+        if (res.ok && res.body) return res;
+      } catch {
+        // try next key
+      }
+    }
+    return null;
   }
 
-  const keys = provider.api_key.split(",").map((k) => k.trim()).filter(Boolean);
-  if (keys.length === 0) return null;
+  let endpoint = provider.base_url?.trim() || "";
+  if (!endpoint) {
+    if (pType === "groq") endpoint = "https://api.groq.com/openai/v1/chat/completions";
+    else if (pType === "deepseek") endpoint = "https://api.deepseek.com/chat/completions";
+    else if (pType === "openrouter") endpoint = "https://openrouter.ai/api/v1/chat/completions";
+    else if (pType === "cerebras") endpoint = "https://api.cerebras.ai/v1/chat/completions";
+    else if (pType === "nvidia") endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
+    else endpoint = "https://api.openai.com/v1/chat/completions";
+  } else if (endpoint.replace(/\/+$/, "").endsWith("/v1")) {
+    endpoint = `${endpoint.replace(/\/+$/, "")}/chat/completions`;
+  }
 
   const messages: Array<{ role: string; content: string }> = [];
   if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
@@ -190,14 +261,14 @@ async function openProviderStream(
           model,
           messages,
           stream: true,
-          temperature: 0.2,
-          max_tokens: 4096,
+          temperature: 0.1,
+          max_tokens: 8192,
         }),
       });
 
       if (res.ok && res.body) return res;
     } catch {
-      // try next key in pool
+      // try next key
     }
   }
 

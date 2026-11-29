@@ -1,23 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 import { invalidateProvidersCache } from "@/lib/brain";
+import { verifyAdminRequest } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 
-function checkAdminAuth(req: NextRequest): boolean {
-  const token = req.headers.get("x-admin-token") || req.headers.get("x-app-secret");
-  const expectedToken = process.env.ADMIN_TOKEN || process.env.APP_SECRET || "lockapp-secret-2026";
-  if (token && token === expectedToken) return true;
-
-  // Check admin_session cookie
-  const cookie = req.cookies.get("admin_session")?.value;
-  if (cookie && cookie === "authenticated") return true;
-
-  return false;
-}
-
 export async function GET(req: NextRequest) {
-  if (!checkAdminAuth(req)) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -35,7 +24,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  if (!checkAdminAuth(req)) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -46,6 +35,8 @@ export async function POST(req: NextRequest) {
     model: string;
     base_url?: string;
     priority?: number;
+    weight?: number;
+    preferred_for?: string | null;
     is_active?: boolean;
   };
 
@@ -56,7 +47,10 @@ export async function POST(req: NextRequest) {
   }
 
   if (!body.provider || !body.api_key || !body.model) {
-    return NextResponse.json({ error: "Missing required fields (provider, api_key, model)" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Missing required fields (provider, api_key, model)" },
+      { status: 400 }
+    );
   }
 
   const { data, error } = await supabaseAdmin
@@ -68,6 +62,8 @@ export async function POST(req: NextRequest) {
       model: body.model.trim(),
       base_url: body.base_url?.trim() || null,
       priority: body.priority ?? 1,
+      weight: body.weight ?? 50,
+      preferred_for: body.preferred_for || null,
       is_active: body.is_active ?? true,
     })
     .select()
@@ -82,7 +78,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  if (!checkAdminAuth(req)) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -94,6 +90,8 @@ export async function PUT(req: NextRequest) {
     model?: string;
     base_url?: string;
     priority?: number;
+    weight?: number;
+    preferred_for?: string | null;
     is_active?: boolean;
   };
 
@@ -114,6 +112,8 @@ export async function PUT(req: NextRequest) {
   if (body.model) updates.model = body.model.trim();
   if (body.base_url !== undefined) updates.base_url = body.base_url?.trim() || null;
   if (body.priority !== undefined) updates.priority = body.priority;
+  if (body.weight !== undefined) updates.weight = body.weight;
+  if (body.preferred_for !== undefined) updates.preferred_for = body.preferred_for || null;
   if (body.is_active !== undefined) updates.is_active = body.is_active;
 
   const { data, error } = await supabaseAdmin
@@ -132,7 +132,7 @@ export async function PUT(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  if (!checkAdminAuth(req)) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
