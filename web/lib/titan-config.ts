@@ -19,6 +19,8 @@ export type TitanConfig = {
   noisePrefixes: string[];
   /** Regex source strings; the client compiles them defensively. */
   noisePatterns: string[];
+  /** Regex sources removed from *within* a line; OCR often merges chrome. */
+  noiseSubstrings: string[];
   /** Markers that start the question block in a captured page. */
   sectionStartMarkers: string[];
   /** Markers that end the question block. */
@@ -190,6 +192,30 @@ const NOISE_PREFIXES = [
   "clicking the submit",
 ];
 
+/**
+ * Chrome that OCR often merges onto a single line with the question, so it
+ * must be removed from *within* a line rather than by whole-line matching.
+ * Patterns tolerate common OCR garbling ("auestjon", "Vtsited", "attemp_").
+ */
+const NOISE_SUBSTRINGS = [
+  "mark\\s+(?:for|tor)\\s+review(?:\\s*&\\s*next)?",
+  "total\\s+\\w*\\s*(?:questions?|auestions?|auestjons?|auestion)?\\s*[:\\-]?\\s*\\d*",
+  "(?:q|au)uest(?:ion|jon)\\s+(?:palette|paper)\\s*[:\\-]?\\s*\\d*",
+  "max\\s*attemp\\w*\\s*[:\\-]?\\s*\\d*",
+  "instructions?",
+  "not\\s+answered(?:\\s+for)?(?:\\s+not\\s+v(?:isited|tsited))?",
+  "clear\\s+response",
+  "save\\s*&\\s*next",
+  "(?:hit\\s*bullseye|whitbullseye)",
+  "report\\s+(?:an?\\s+)?(?:issue|problem|error|question)",
+  "question\\s+palette",
+  "question\\s+paper",
+  "time\\s*left\\s*[:\\-]?\\s*[\\d:.\\s]+",
+  "timeleft\\s*[:\\-]?\\s*[\\d:.\\s]+",
+  "q(?:uestion|auestion)?\\s*no\\.?\\s*[:\\-]?\\s*\\d+",
+  "^[\\s:;,.|\\-]+$",
+];
+
 const SECTION_START_MARKERS = [
   "select the correct answer",
   "choose the correct option",
@@ -215,6 +241,7 @@ export const DEFAULT_TITAN_CONFIG: TitanConfig = {
   noiseExact: NOISE_EXACT,
   noisePrefixes: NOISE_PREFIXES,
   noisePatterns: NOISE_PATTERNS,
+  noiseSubstrings: NOISE_SUBSTRINGS,
   sectionStartMarkers: SECTION_START_MARKERS,
   sectionEndMarkers: SECTION_END_MARKERS,
   capture: { maxWidth: 1600, mcqRetryWidth: 0, fullWidth: 0 },
@@ -250,6 +277,7 @@ function mergeConfig(base: TitanConfig, override: Partial<TitanConfig>): TitanCo
     noiseExact: asStrings(override.noiseExact, base.noiseExact),
     noisePrefixes: asStrings(override.noisePrefixes, base.noisePrefixes),
     noisePatterns: asStrings(override.noisePatterns, base.noisePatterns),
+    noiseSubstrings: asStrings(override.noiseSubstrings, base.noiseSubstrings),
     sectionStartMarkers: asStrings(override.sectionStartMarkers, base.sectionStartMarkers),
     sectionEndMarkers: asStrings(override.sectionEndMarkers, base.sectionEndMarkers),
     capture: {
