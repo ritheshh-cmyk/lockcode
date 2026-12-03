@@ -74,7 +74,7 @@ export function BrainProvidersTab({ providers, onRefresh }: BrainProvidersTabPro
   const [auditing, setAuditing] = useState(false);
   const [auditResultMsg, setAuditResultMsg] = useState("");
   const [chaosTarget, setChaosTarget] = useState<string | null>(null);
-  const [autoAudit, setAutoAudit] = useState(true);
+  const [autoAudit, setAutoAudit] = useState(false);
   const [auditCountdown, setAuditCountdown] = useState(30);
 
   useEffect(() => {
@@ -158,6 +158,13 @@ export function BrainProvidersTab({ providers, onRefresh }: BrainProvidersTabPro
       baseUrl: "https://openrouter.ai/api/v1/chat/completions",
       icon: "hub",
       color: "text-indigo-400 bg-indigo-400/10 border-indigo-400/20",
+    },
+    nvidia: {
+      label: "NVIDIA NIM",
+      model: "meta/llama-3.3-70b-instruct",
+      baseUrl: "https://integrate.api.nvidia.com/v1/chat/completions",
+      icon: "memory",
+      color: "text-lime-400 bg-lime-400/10 border-lime-400/20",
     },
     custom: {
       label: "Custom / Self-Hosted",
@@ -486,9 +493,10 @@ export function BrainProvidersTab({ providers, onRefresh }: BrainProvidersTabPro
             <label className="block text-xs font-medium text-[#86868b] mb-2 uppercase tracking-wider text-[10px]">
               Load Balancing Mode
             </label>
-            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 rounded-xl bg-white/[0.04] border border-white/[0.08]">
               {[
                 { id: "waterfall", label: "Waterfall" },
+                { id: "lowest_latency", label: "Fastest ms" },
                 { id: "weighted", label: "Weighted %" },
                 { id: "round_robin", label: "Round-Robin" },
               ].map((s) => (
@@ -685,7 +693,15 @@ export function BrainProvidersTab({ providers, onRefresh }: BrainProvidersTabPro
                       </div>
                     )}
 
-                    {/* Historical Latency Indicator */}
+                    {/* Historical Latency & Call Telemetry */}
+                    {p.total_calls > 0 && (
+                      <span
+                        className="text-[11px] font-mono text-emerald-400/90 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20"
+                        title={`${p.successful_calls}/${p.total_calls} successful calls`}
+                      >
+                        {p.total_calls} calls ({Math.round(((p.successful_calls || 0) / p.total_calls) * 100)}%)
+                      </span>
+                    )}
                     {p.last_latency_ms > 0 && !hasTestedThis && (
                       <span className="text-[11px] font-mono text-[#86868b] px-2 py-1 rounded-lg bg-white/[0.04] border border-white/[0.06]">
                         ⚡ {p.last_latency_ms}ms

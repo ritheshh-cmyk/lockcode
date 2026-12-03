@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { executeBrainQuery, getActiveProviders } from "@/lib/brain";
-import { supabaseAdmin } from "@/lib/supabase";
+import { executeBrainQuery, getActiveProviders, getRoutingConfig } from "@/lib/brain";
 import { validateLicenseKey } from "@/lib/license-validator";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
+
+interface GeminiPart {
+  text?: string;
+  inlineData?: { mimeType?: string; data?: string };
+}
 
 interface UniversalRequestBody {
   regKey?: string;
@@ -13,48 +17,69 @@ interface UniversalRequestBody {
   optionsCount?: number;
   options_count?: number;
   prompt?: string;
+  question?: string;
   systemPrompt?: string;
+  forceCustomPrompt?: boolean;
   language?: string;
   model?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
   // Backward compatibility with raw Gemini JSON
-  contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>;
+  contents?: Array<{ role?: string; parts?: GeminiPart[] }>;
   systemInstruction?: { parts?: Array<{ text?: string }> };
 }
 
-function extractPromptFromGeminiContents(contents?: Array<{ role?: string; parts?: Array<{ text?: string }> }>): string {
-  if (!contents || !Array.isArray(contents)) return "";
+function extractFromGeminiContents(
+  contents?: Array<{ role?: string; parts?: GeminiPart[] }>
+): { text: string; imageBase64?: string; imageMimeType?: string } {
+  if (!contents || !Array.isArray(contents)) return { text: "" };
   const texts: string[] = [];
+  let imageBase64: string | undefined;
+  let imageMimeType: string | undefined;
+
   for (const c of contents) {
     if (c?.parts && Array.isArray(c.parts)) {
       for (const p of c.parts) {
         if (p?.text) texts.push(p.text);
+        if (!imageBase64 && p?.inlineData?.data) {
+          imageBase64 = p.inlineData.data;
+          imageMimeType = p.inlineData.mimeType || "image/png";
+        }
       }
     }
   }
-  return texts.join("\n").trim();
+  return { text: texts.join("\n").trim(), imageBase64, imageMimeType };
 }
 
-function extractSystemPromptFromInstruction(instruction?: { parts?: Array<{ text?: string }> }): string {
+function extractSystemPromptFromInstruction(instruction?: {
+  parts?: Array<{ text?: string }>;
+}): string {
   if (!instruction?.parts || !Array.isArray(instruction.parts)) return "";
-  return instruction.parts.map((p) => p.text || "").join("\n").trim();
+  return instruction.parts
+    .map((p) => p.text || "")
+    .join("\n")
+    .trim();
 }
-
-
 
 /**
  * Diagnostic & Health Check GET Handler
  */
-export async function GET(req: NextRequest) {
-  const activeProviders = await getActiveProviders();
+export async function GET() {
+  const [activeProviders, routingConfig] = await Promise.all([
+    getActiveProviders(),
+    getRoutingConfig(),
+  ]);
   const hasSecret = Boolean(process.env.APP_SECRET);
 
   return NextResponse.json({
     status: "healthy",
     service: "titan-ai-brain",
-    version: "3.1.0",
+    version: "3.2.0",
     runtime: "nodejs",
     configured: {
       app_secret: hasSecret,
+      routing_strategy: routingConfig.strategy,
+      override_client_prompt: routingConfig.overrideClientPrompt,
       active_providers_count: activeProviders.length,
       providers: activeProviders.map((p) => ({
         provider: p.provider,
@@ -62,6 +87,8 @@ export async function GET(req: NextRequest) {
         model: p.model,
         priority: p.priority,
         last_latency_ms: p.last_latency_ms,
+        total_calls: p.total_calls,
+        successful_calls: p.successful_calls,
       })),
     },
     supported_modes: ["code", "mcq", "explain", "format", "raw"],
@@ -69,6 +96,7 @@ export async function GET(req: NextRequest) {
       "/api/bridge/generate",
       "/api/bridge/mcq",
       "/api/bridge/format",
+      "/api/bridge/stream",
       "/api/bridge/health",
       "/api/admin/providers",
       "/api/admin/stream",
@@ -79,10 +107,9 @@ export async function GET(req: NextRequest) {
 
 /**
  * Universal AI Completion Bridge POST Handler
- * Connects TITAN desktop client to the centralized multi-provider Brain.
+ * Connects TITAN desktop client (text + multimodal screenshot fallback) to the centralized Brain.
  */
 export async function POST(req: NextRequest) {
-  // 1. Authenticate Request via Secret Header
   const appSecret = req.headers.get("x-app-secret");
   const expectedSecret = process.env.APP_SECRET || "lockapp-secret-2026";
 
@@ -93,7 +120,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 2. Parse and Validate Request Body
   let body: UniversalRequestBody;
   try {
     body = await req.json();
@@ -104,54 +130,86 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Normalize prompt and system instruction from either simplified or raw Gemini format
-  let userPrompt = (body.prompt || (body as any).question || "").trim();
+  let userPrompt = (body.prompt || body.question || "").trim();
   let systemPrompt = (body.systemPrompt || "").trim();
+  let imageBase64 = (body.imageBase64 || "").trim() || undefined;
+  let imageMimeType = (body.imageMimeType || "").trim() || undefined;
 
-  if (!userPrompt && body.contents) {
-    userPrompt = extractPromptFromGeminiContents(body.contents);
+  if (body.contents) {
+    const parsed = extractFromGeminiContents(body.contents);
+    if (!userPrompt && parsed.text) userPrompt = parsed.text;
+    if (!imageBase64 && parsed.imageBase64) {
+      imageBase64 = parsed.imageBase64;
+      imageMimeType = parsed.imageMimeType;
+    }
   }
   if (!systemPrompt && body.systemInstruction) {
     systemPrompt = extractSystemPromptFromInstruction(body.systemInstruction);
   }
 
+  const mode = (body.mode || "code").toLowerCase();
+
+  if (!userPrompt && imageBase64) {
+    userPrompt =
+      mode === "mcq"
+        ? "Read EVERY multiple-choice question and its options from the attached screenshot and solve them all in order."
+        : "Read the coding problem from the attached screenshot and output ONLY the solution code.";
+  }
+
   if (!userPrompt) {
     return NextResponse.json(
-      { success: false, error: "Missing required prompt or contents" },
+      { success: false, error: "Missing required prompt, contents, or imageBase64" },
       { status: 400 }
     );
   }
 
-  const mode = (body.mode || "code").toLowerCase();
-  const language = body.language || "Java";
-  const regKey = (body.regKey || body.reg_key || req.headers.get("x-reg-key") || "anonymous").trim();
+  const language = body.language || "";
+  const regKey = (
+    body.regKey ||
+    body.reg_key ||
+    req.headers.get("x-reg-key") ||
+    "anonymous"
+  ).trim();
 
-  // 3. Per-query license validation (payload-bound instant killswitch)
   const licenseError = await validateLicenseKey(regKey);
   if (licenseError) {
     return NextResponse.json(
-      { success: false, error: `License validation failed: ${licenseError}`, killswitch: true },
+      {
+        success: false,
+        error: `License validation failed: ${licenseError}`,
+        killswitch: true,
+      },
       { status: 403 }
     );
   }
 
-  const optionsCount = body.optionsCount || body.options_count || (userPrompt.toLowerCase().includes("option 5") || userPrompt.toLowerCase().includes("e)") ? 5 : 4);
+  const optionsCount =
+    body.optionsCount ||
+    body.options_count ||
+    (userPrompt.toLowerCase().includes("option 5") ||
+    userPrompt.toLowerCase().includes("e)")
+      ? 5
+      : 4);
 
-  // 4. Execute Query Through Centralized AI Brain
   const brainResult = await executeBrainQuery({
     prompt: userPrompt,
     systemPrompt,
+    forceCustomPrompt: Boolean(body.forceCustomPrompt),
     mode,
     optionsCount,
     language,
     regKey,
+    imageBase64,
+    imageMimeType,
   });
 
   if (!brainResult.success) {
     return NextResponse.json(
       {
         success: false,
-        error: brainResult.error || "Execution failed across all AI providers in the Brain cascade",
+        error:
+          brainResult.error ||
+          "Execution failed across all AI providers in the Brain cascade",
         failoverHistory: brainResult.failoverHistory,
         latency_ms: brainResult.latency_ms,
       },
@@ -159,7 +217,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 5. Deliver Exact Standardized TITAN Contract
   return NextResponse.json(
     {
       success: true,
@@ -167,10 +224,12 @@ export async function POST(req: NextRequest) {
       provider: brainResult.provider,
       model: brainResult.model,
       mode,
+      systemPromptUsed: brainResult.systemPromptUsed,
       latency_ms: brainResult.latency_ms,
       tokens: brainResult.tokens,
       candidates: brainResult.candidates,
       choices: brainResult.choices,
+      failoverHistory: brainResult.failoverHistory,
     },
     {
       headers: { "Cache-Control": "no-store, max-age=0" },

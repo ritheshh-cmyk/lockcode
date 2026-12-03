@@ -68,12 +68,15 @@ export function LicensesTab({ licenses, setLicenses, providers = [], onRefresh, 
       }
     };
     fetchPresence();
-    const iv = setInterval(fetchPresence, 10_000);
+    const iv = setInterval(() => {
+      fetchPresence();
+      void onRefresh();
+    }, 15_000);
     return () => {
       mounted = false;
       clearInterval(iv);
     };
-  }, []);
+  }, [onRefresh]);
 
   const now = new Date();
 
@@ -775,13 +778,6 @@ export function LicensesTab({ licenses, setLicenses, providers = [], onRefresh, 
                     className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs text-white placeholder-white/30 focus:outline-none focus:border-[#0a84ff]"
                   />
                 </div>
-
-                {errorMsg && (
-                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-400 flex items-center space-x-2">
-                    <span className="material-symbols-outlined text-[16px]">error</span>
-                    <span>{errorMsg}</span>
-                  </div>
-                )}
               </div>
 
               {/* Pinned Footer */}

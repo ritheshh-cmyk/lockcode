@@ -2,22 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 import { testProviderConnection, invalidateProvidersCache, AIProviderRecord } from "@/lib/brain";
 import { broadcastEvent, createEventId } from "@/lib/events";
+import { verifyAdminRequest } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
 /**
  * Automated Live Health Watcher & Circuit Breaker Auditor
- * Concurrently pings all configured providers, measures real-world response times,
- * trips backoff timers on failure, and updates Supabase telemetry in real time.
+ * Only pings enabled (`is_active = true`) providers so disabled standby keys are never drained.
  */
 export async function GET(req: NextRequest) {
-  const token = req.headers.get("x-admin-token") || req.nextUrl.searchParams.get("token");
-  const expectedToken = process.env.ADMIN_TOKEN || "lockapp-admin-token-2026";
-  const appSecret = req.headers.get("x-app-secret");
-  const expectedSecret = process.env.APP_SECRET || "lockapp-secret-2026";
-
-  if (token !== expectedToken && appSecret !== expectedSecret) {
+  if (!(await verifyAdminRequest(req))) {
     return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
   }
 
@@ -25,42 +20,35 @@ export async function GET(req: NextRequest) {
     const { data: providers, error } = await supabaseAdmin
       .from("ai_providers")
       .select("*")
+      .eq("is_active", true)
       .order("priority", { ascending: true });
 
     if (error || !providers || providers.length === 0) {
       return NextResponse.json({
         success: true,
-        message: "No providers configured to audit",
+        message: "No active providers configured to audit",
         results: [],
         timestamp: new Date().toISOString(),
       });
     }
 
-    // Ping all providers in parallel
     const auditPromises = providers.map(async (p: AIProviderRecord) => {
       const pingRes = await testProviderConnection(p);
       const isHealthy = pingRes.success;
 
-      // Update provider in Supabase
       const updateData: Record<string, unknown> = {
         last_latency_ms: pingRes.latency_ms,
         last_error: isHealthy ? null : (pingRes.message || "Health ping failed").slice(0, 500),
       };
 
       if (!isHealthy) {
-        // Auto-trip circuit breaker for 45s on health check failure
         updateData.rate_limited_until = new Date(Date.now() + 45_000).toISOString();
       } else if (p.rate_limited_until && new Date(p.rate_limited_until) <= new Date()) {
-        // Clear expired rate limit
         updateData.rate_limited_until = null;
       }
 
-      await supabaseAdmin
-        .from("ai_providers")
-        .update(updateData)
-        .eq("id", p.id);
+      await supabaseAdmin.from("ai_providers").update(updateData).eq("id", p.id);
 
-      // Broadcast health check event to Live Radar
       broadcastEvent({
         id: createEventId(),
         type: isHealthy ? "provider_change" : "error",
@@ -69,7 +57,9 @@ export async function GET(req: NextRequest) {
         model: p.model,
         latency_ms: pingRes.latency_ms,
         success: isHealthy,
-        message: isHealthy ? `Health Audit OK (${pingRes.latency_ms}ms)` : `Health Audit Failed: ${pingRes.message}`,
+        message: isHealthy
+          ? `Health Audit OK (${pingRes.latency_ms}ms)`
+          : `Health Audit Failed: ${pingRes.message}`,
       });
 
       return {

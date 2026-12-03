@@ -1,7 +1,11 @@
 "use client";
 
 import React, { useState } from "react";
-import { License } from "../actions";
+import {
+  License,
+  runPlaygroundSimulation,
+  getSystemPromptsConfig,
+} from "../actions";
 
 interface PlaygroundTabProps {
   licenses?: License[];
@@ -11,6 +15,8 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
   const [prompt, setPrompt] = useState(
     "Given an array of integers nums and an integer target, return indices of the two numbers such that they add up to target. You may assume each input would have exactly one solution."
   );
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [showSystemPrompt, setShowSystemPrompt] = useState(false);
   const [mode, setMode] = useState<"code" | "mcq" | "explain">("code");
   const [language, setLanguage] = useState("Java");
   const [keyChoice, setKeyChoice] = useState("anonymous");
@@ -19,7 +25,7 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const [viewMode, setViewMode] = useState<"text" | "json">("text");
+  const [viewMode, setViewMode] = useState<"text" | "prompt" | "json">("text");
 
   const effectiveKey = keyChoice === "custom" ? customKey.trim() : keyChoice;
 
@@ -32,7 +38,7 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
         "Given an array of integers nums and an integer target, return indices of the two numbers such that they add up to target. Return indices.",
     },
     {
-      label: "Binary Search (Code)",
+      label: "Binary Search (Python)",
       mode: "code" as const,
       lang: "Python",
       prompt:
@@ -54,6 +60,14 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
     },
   ];
 
+  const handleLoadServerPrompt = async () => {
+    setShowSystemPrompt(true);
+    const cfg = await getSystemPromptsConfig();
+    if (mode === "code") setSystemPrompt(cfg.codePrompt);
+    else if (mode === "mcq") setSystemPrompt(cfg.mcqPrompt);
+    else setSystemPrompt(cfg.explainPrompt);
+  };
+
   const handleRun = async () => {
     if (!prompt.trim()) return;
     setLoading(true);
@@ -61,33 +75,26 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
     setResult(null);
 
     try {
-      const res = await fetch("/api/bridge/generate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-app-secret": "lockapp-secret-2026",
-          "x-reg-key": effectiveKey || "anonymous",
-        },
-        body: JSON.stringify({
-          prompt: prompt.trim(),
-          mode,
-          language,
-          regKey: effectiveKey || "anonymous",
-        }),
+      const res = await runPlaygroundSimulation({
+        prompt: prompt.trim(),
+        systemPrompt: systemPrompt.trim() || undefined,
+        mode,
+        language,
+        regKey: effectiveKey || "anonymous",
       });
 
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setError(data.error || `HTTP ${res.status}: Failed to generate answer`);
-        if (data.killswitch) {
-          setError(`🚨 Remote Killswitch Triggered: ${data.error}`);
+      if (!res.success || !res.data) {
+        if (res.killswitch) {
+          setError(`🚨 Remote Killswitch Triggered: ${res.error}`);
+        } else {
+          setError(res.error || "Failed to generate answer");
         }
       } else {
-        setResult(data);
+        setResult(res.data);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setError(`Network error: ${msg}`);
+      setError(`Simulation error: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -110,8 +117,7 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
           </h2>
         </div>
         <p className="text-xs text-[#86868b] mt-0.5">
-          Simulate exact query payloads sent by the TITAN desktop client.
-          Watch Vercel dynamically select the best upstream provider, measure latency, and verify that the exact TITAN response payload is returned.
+          Simulate exact query payloads, inspect the resolved System Prompt sent to upstream LLMs, and verify provider failover & latency.
         </p>
       </div>
 
@@ -152,7 +158,7 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
                 className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#0a84ff]"
               >
                 <option value="code" className="bg-[#1c1c1e]">Code (Optimized)</option>
-                <option value="mcq" className="bg-[#1c1c1e]">MCQ Fast-Solver</option>
+                <option value="mcq" className="bg-[#1c1c1e]">MCQ Batch Solver</option>
                 <option value="explain" className="bg-[#1c1c1e]">Explain (Big-O)</option>
               </select>
             </div>
@@ -167,8 +173,12 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
                 <option value="Java" className="bg-[#1c1c1e]">Java</option>
                 <option value="Python" className="bg-[#1c1c1e]">Python</option>
                 <option value="C++" className="bg-[#1c1c1e]">C++</option>
+                <option value="C" className="bg-[#1c1c1e]">C</option>
                 <option value="C#" className="bg-[#1c1c1e]">C#</option>
                 <option value="JavaScript" className="bg-[#1c1c1e]">JavaScript</option>
+                <option value="TypeScript" className="bg-[#1c1c1e]">TypeScript</option>
+                <option value="Go" className="bg-[#1c1c1e]">Go</option>
+                <option value="Rust" className="bg-[#1c1c1e]">Rust</option>
               </select>
             </div>
 
@@ -179,10 +189,9 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
                 onChange={(e) => setKeyChoice(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#0a84ff]"
               >
-                <option value="anonymous" className="bg-[#1c1c1e]">Anonymous (Stealth)</option>
+                <option value="anonymous" className="bg-[#1c1c1e]">Anonymous (Admin Test)</option>
                 {licenses
                   .filter((l) => l.is_active)
-                  .slice(0, 10)
                   .map((l) => (
                     <option key={l.id} value={l.reg_key} className="bg-[#1c1c1e]">
                       Key {l.reg_key} {l.label ? `(${l.label})` : ""}
@@ -206,6 +215,44 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
               />
             </div>
           )}
+
+          {/* Optional System Prompt Override */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <button
+                type="button"
+                onClick={() => setShowSystemPrompt((v) => !v)}
+                className="text-[11px] font-medium text-[#0a84ff] hover:underline flex items-center space-x-1"
+              >
+                <span className="material-symbols-outlined text-[14px]">
+                  {showSystemPrompt ? "expand_less" : "expand_more"}
+                </span>
+                <span>
+                  {showSystemPrompt
+                    ? "Hide Custom System Prompt Override"
+                    : "Optional: Custom System Prompt Override"}
+                </span>
+              </button>
+              {showSystemPrompt && (
+                <button
+                  type="button"
+                  onClick={handleLoadServerPrompt}
+                  className="text-[10px] text-[#86868b] hover:text-white underline"
+                >
+                  Load Current Server Default
+                </button>
+              )}
+            </div>
+            {showSystemPrompt && (
+              <textarea
+                rows={4}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                placeholder="Leave empty to automatically apply the active Brain Server System Prompt (configured in System Specs)..."
+                className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.03] border border-white/[0.08] text-xs font-mono text-[#f5f5f7] placeholder-white/30 focus:outline-none focus:border-[#0a84ff] leading-relaxed"
+              />
+            )}
+          </div>
 
           {/* Prompt Textarea */}
           <div>
@@ -245,7 +292,7 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
         {/* Right Column: Execution Telemetry & Response */}
         <div className="apple-glass-card rounded-2xl p-5 sm:p-6 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between pb-3 border-b border-white/[0.08] mb-4">
+            <div className="flex items-center justify-between pb-3 border-b border-white/[0.08] mb-4 flex-wrap gap-2">
               <span className="text-xs font-semibold text-white tracking-tight flex items-center space-x-1.5">
                 <span className="material-symbols-outlined text-[16px] text-emerald-400">output</span>
                 <span>Brain Response (Received by TITAN)</span>
@@ -255,23 +302,33 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
                 <div className="flex items-center space-x-1 p-0.5 rounded-lg bg-white/[0.06] border border-white/[0.08]">
                   <button
                     onClick={() => setViewMode("text")}
-                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-md transition-all duration-200 ios-press ${
+                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-md transition-all duration-200 ${
                       viewMode === "text"
-                        ? "bg-white/[0.2] text-white shadow-sm border border-white/[0.12]"
-                        : "text-[#86868b] hover:text-white border border-transparent"
+                        ? "bg-white/[0.2] text-white shadow-sm"
+                        : "text-[#86868b] hover:text-white"
                     }`}
                   >
-                    Clean Code
+                    Output
+                  </button>
+                  <button
+                    onClick={() => setViewMode("prompt")}
+                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-md transition-all duration-200 ${
+                      viewMode === "prompt"
+                        ? "bg-white/[0.2] text-white shadow-sm"
+                        : "text-[#86868b] hover:text-white"
+                    }`}
+                  >
+                    System Prompt Sent
                   </button>
                   <button
                     onClick={() => setViewMode("json")}
-                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-md transition-all duration-200 ios-press ${
+                    className={`px-2 py-0.5 text-[10px] font-semibold rounded-md transition-all duration-200 ${
                       viewMode === "json"
-                        ? "bg-white/[0.2] text-white shadow-sm border border-white/[0.12]"
-                        : "text-[#86868b] hover:text-white border border-transparent"
+                        ? "bg-white/[0.2] text-white shadow-sm"
+                        : "text-[#86868b] hover:text-white"
                     }`}
                   >
-                    Raw TITAN JSON
+                    Raw JSON
                   </button>
                 </div>
               )}
@@ -298,53 +355,55 @@ export function PlaygroundTab({ licenses = [] }: PlaygroundTabProps) {
                   <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
                     ⏱ {String(result.latency_ms)}ms
                   </span>
-                  {result.tokens && typeof result.tokens === "object" && (
+                  {Boolean(result.tokens) && (
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-[#0a84ff]/10 text-[#0a84ff] border border-[#0a84ff]/20">
-                      {(result.tokens as any).total ?? 0} tokens
+                      {String((result.tokens as { total?: number })?.total || 0)} tokens
                     </span>
                   )}
                 </div>
 
-                {/* Response Body */}
+                {/* Output Code Box */}
                 <div className="relative">
-                  <pre className="p-4 rounded-xl bg-black/60 border border-white/[0.08] text-xs font-mono text-[#f5f5f7] overflow-x-auto max-h-[360px] whitespace-pre-wrap leading-relaxed">
+                  <pre className="p-4 rounded-xl bg-black/60 border border-white/[0.08] text-xs font-mono text-[#e5e5ea] overflow-x-auto max-h-[360px] overflow-y-auto whitespace-pre-wrap leading-relaxed">
                     {viewMode === "text"
                       ? String(result.text || "")
+                      : viewMode === "prompt"
+                      ? String(result.systemPromptUsed || "(none)")
                       : JSON.stringify(result, null, 2)}
                   </pre>
+
                   <button
                     onClick={() =>
                       handleCopy(
                         viewMode === "text"
                           ? String(result.text || "")
+                          : viewMode === "prompt"
+                          ? String(result.systemPromptUsed || "")
                           : JSON.stringify(result, null, 2)
                       )
                     }
-                    className="absolute top-2 right-2 px-2.5 py-1 rounded-lg bg-white/[0.1] hover:bg-white/[0.18] text-[10px] font-semibold text-white transition-colors flex items-center space-x-1"
+                    className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-[11px] text-white flex items-center space-x-1 backdrop-blur-md border border-white/[0.1] transition-colors"
                   >
-                    <span className="material-symbols-outlined text-[14px]">
+                    <span className="material-symbols-outlined text-[13px]">
                       {copied ? "check" : "content_copy"}
                     </span>
-                    <span>{copied ? "Copied!" : "Copy"}</span>
+                    <span>{copied ? "Copied" : "Copy"}</span>
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="h-64 flex flex-col items-center justify-center text-center text-[#86868b]">
-                <span className="material-symbols-outlined text-[36px] opacity-30 mb-2">
-                  psychology
-                </span>
-                <p className="text-xs font-medium">Ready to dispatch.</p>
-                <p className="text-[11px] opacity-70 mt-0.5">
-                  Click &ldquo;Dispatch to Brain&rdquo; to simulate a live client execution.
-                </p>
-              </div>
+              !error && (
+                <div className="py-20 text-center text-[#86868b] flex flex-col items-center justify-center">
+                  <span className="material-symbols-outlined text-[36px] text-white/20 mb-2">
+                    terminal
+                  </span>
+                  <p className="text-xs font-medium text-white/60">Ready to Simulate</p>
+                  <p className="text-[11px] text-[#86868b] max-w-xs mt-1">
+                    Click &ldquo;Dispatch to Brain&rdquo; to execute a live request through your configured AI cascade and inspect the exact system prompt &amp; response.
+                  </p>
+                </div>
+              )
             )}
-          </div>
-
-          <div className="pt-4 border-t border-white/[0.06] mt-4 flex items-center justify-between text-[11px] text-[#86868b]">
-            <span>Contract Version: 3.2.0</span>
-            <span className="text-emerald-400 font-medium">100% Client Compatible</span>
           </div>
         </div>
       </div>

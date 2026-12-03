@@ -96,6 +96,7 @@ _RUNTIME_API_KEYS: list = []
 _RUNTIME_LANGUAGE: str  = "Java"
 _RUNTIME_MODEL: str     = "gemini"
 _RUNTIME_REG_KEY: str   = ""
+_RUNTIME_CUSTOM_CODING_PROMPT: str = ""
 
 # Default prompts (overridden by gemini.ini [prompts] section)
 _DEFAULT_CODING_PROMPT = (
@@ -143,16 +144,10 @@ _DEFAULT_MCQ_PROMPT = (
 def _read_credentials_from_stdin() -> tuple[list, str, str, str]:
     """
     Read JSON credentials written by launcher via stdin pipe.
-    Returns (api_keys, language, model, reg_key). Falls back to empty list / Java / gemini if stdin
+    Returns (api_keys, language, model, reg_key). Falls back to gemini.ini / env if stdin
     is not a pipe (dev mode) or if parsing fails.
-
-    Why stdin:
-    - No file ever written to disk
-    - Not visible in Task Manager (unlike CLI args)
-    - Not visible in Process Explorer (unlike env vars)
-    - Launcher's RAM is separate from TITAN's RAM — launcher dying doesn't
-      wipe our copy of the key.
     """
+    global _RUNTIME_CUSTOM_CODING_PROMPT
     try:
         if sys.stdin and not sys.stdin.isatty():
             import msvcrt
@@ -168,11 +163,14 @@ def _read_credentials_from_stdin() -> tuple[list, str, str, str]:
                     model_str = data.get("model", "gemini").strip() or "gemini"
                     keys = [k.strip() for k in raw_key.split(",") if k.strip()]
                     reg_key = data.get("reg_key", "").strip()
+                    custom_cp = data.get("coding_prompt", "").strip()
+                    if custom_cp:
+                        _RUNTIME_CUSTOM_CODING_PROMPT = custom_cp
                     return keys, lang, model_str, reg_key
     except Exception:
         pass
 
-    # Read from gemini.ini if present next to exe or in project
+    # Read from gemini.ini if present next to exe or in project (even if api_keys is empty — Vercel Bridge mode)
     candidate_dirs = [
         os.path.dirname(os.path.abspath(sys.argv[0])),
         os.path.dirname(os.path.abspath(__file__)),
@@ -189,21 +187,26 @@ def _read_credentials_from_stdin() -> tuple[list, str, str, str]:
                 keys = [k.strip() for k in raw_keys.replace("\n", ",").split(",") if k.strip()]
                 lang = cfg.get("prompts", "coding_language", fallback="Java").strip() or "Java"
                 model_str = cfg.get("gemini", "model", fallback="gemini").strip() or "gemini"
-                if keys:
-                    return keys, lang, model_str, ""
+                reg_key = cfg.get("gemini", "reg_key", fallback="").strip()
+                ini_cp = cfg.get("prompts", "coding_prompt", fallback="").strip()
+                if ini_cp:
+                    _RUNTIME_CUSTOM_CODING_PROMPT = ini_cp
+                return keys, lang, model_str, reg_key
             except Exception:
                 pass
 
     # Dev-mode fallback: no launcher → check env var
     env_key_raw = os.getenv("GEMINI_API_KEY", "").strip()
-    env_lang = os.getenv("GEMINI_LANG", "Java").strip()
-    env_model = os.getenv("GEMINI_MODEL", "gemini").strip()
+    env_lang = os.getenv("GEMINI_LANG", "Java").strip() or "Java"
+    env_model = os.getenv("GEMINI_MODEL", "gemini").strip() or "gemini"
+    env_reg_key = os.getenv("TITAN_REG_KEY", "").strip()
     env_keys = [k.strip() for k in env_key_raw.split(",") if k.strip()]
-    return env_keys, env_lang, env_model, ""
+    return env_keys, env_lang, env_model, env_reg_key
 
 def get_coding_prompt(language: str = "Java") -> str:
-    """Return hardcoded coding system prompt with runtime language injected."""
-    return _DEFAULT_CODING_PROMPT.replace("{language}", language or "Java")
+    """Return configured coding system prompt (from INI/stdin or canonical default) with {language} injected."""
+    template = (_RUNTIME_CUSTOM_CODING_PROMPT or "").strip() or _DEFAULT_CODING_PROMPT
+    return template.replace("{language}", language or "Java")
 
 
 def get_mcq_prompt(options_count: int = 4) -> str:
@@ -2190,6 +2193,8 @@ class CodeChatbotThread(QThread):
                     texts = []
                     for p in parts:
                         if isinstance(p, dict):
+                            if p.get("thought"):
+                                continue
                             t = p.get("text")
                             if t:
                                 texts.append(t)
@@ -2227,7 +2232,7 @@ class CodeChatbotThread(QThread):
 
             # ── 1. Primary: Centralized Vercel Edge AI Hub ──
             bridge_answer = _call_vercel_bridge(
-                self.prompt or user_text,
+                user_text,
                 system_prompt,
                 mode="code",
                 image_bytes=self.image_bytes,
@@ -2301,9 +2306,9 @@ class CodeChatbotThread(QThread):
                             if _RUNTIME_MODEL != "gemini":
                                 _timeout = (5, 90)
                             elif img_b64:
-                                _timeout = (5, 25)
+                                _timeout = (5, 60)
                             else:
-                                _timeout = (3, 10)
+                                _timeout = (5, 45)
                             response = HTTP_SESSION.post(base_endpoint, headers=headers, params=req_params, json=data, timeout=_timeout, verify=SSL_VERIFY)
                             if response is not None:
                                 logging.debug(f"Generative API response status ({model_short}): {response.status_code}")

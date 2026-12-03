@@ -13,9 +13,10 @@ export function BulkLicenseModal({ onClose, onSuccess, providers = [] }: BulkLic
   const [count, setCount] = useState(10);
   const [trialDays, setTrialDays] = useState(30);
   const [label, setLabel] = useState("");
+  const [language, setLanguage] = useState("Java");
   const [allottedModel, setAllottedModel] = useState("all");
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<{ keys: string[]; created: number } | null>(null);
+  const [result, setResult] = useState<{ keys: string[]; created: number; expires_at?: string } | null>(null);
   const [error, setError] = useState("");
 
   const handleGenerate = async () => {
@@ -26,11 +27,17 @@ export function BulkLicenseModal({ onClose, onSuccess, providers = [] }: BulkLic
     setLoading(true);
     setError("");
     try {
-      const res = await createBulkLicenses(count, trialDays, (label || "").trim(), allottedModel);
+      const res = await createBulkLicenses(
+        count,
+        trialDays,
+        (label || "").trim(),
+        allottedModel,
+        language
+      );
       if (res.error) {
         setError(res.error);
       } else {
-        setResult({ keys: res.keys, created: res.created });
+        setResult({ keys: res.keys, created: res.created, expires_at: res.expires_at });
         onSuccess(res.keys);
       }
     } catch (e: unknown) {
@@ -43,7 +50,13 @@ export function BulkLicenseModal({ onClose, onSuccess, providers = [] }: BulkLic
 
   const exportCSV = () => {
     if (!result) return;
-    const csv = ["reg_key,label,trial_days", ...result.keys.map((k) => `${k},"${label || ""}",${trialDays}`)].join("\n");
+    const csv = [
+      "reg_key,label,language,model,trial_days,expires_at",
+      ...result.keys.map(
+        (k) =>
+          `${k},"${label || ""}","${language}","${allottedModel}",${trialDays},"${result.expires_at || ""}"`
+      ),
+    ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -56,7 +69,14 @@ export function BulkLicenseModal({ onClose, onSuccess, providers = [] }: BulkLic
   const exportJSON = () => {
     if (!result) return;
     const json = JSON.stringify(
-      result.keys.map((k) => ({ reg_key: k, label: label || null, trial_days: trialDays })),
+      result.keys.map((k) => ({
+        reg_key: k,
+        label: label || null,
+        language,
+        model: allottedModel,
+        trial_days: trialDays,
+        expires_at: result.expires_at || null,
+      })),
       null,
       2
     );
@@ -196,6 +216,22 @@ export function BulkLicenseModal({ onClose, onSuccess, providers = [] }: BulkLic
                   onChange={(e) => setLabel(e.target.value)}
                   style={inputStyle}
                 />
+              </div>
+
+              <div>
+                <div style={labelStyle}>Default Coding Language</div>
+                <select
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  style={inputStyle}
+                >
+                  <option value="Java" style={{ background: "#1c1c1e" }}>Java</option>
+                  <option value="Python" style={{ background: "#1c1c1e" }}>Python</option>
+                  <option value="C++" style={{ background: "#1c1c1e" }}>C++</option>
+                  <option value="C" style={{ background: "#1c1c1e" }}>C</option>
+                  <option value="C#" style={{ background: "#1c1c1e" }}>C#</option>
+                  <option value="JavaScript" style={{ background: "#1c1c1e" }}>JavaScript</option>
+                </select>
               </div>
 
               <div>
